@@ -1,14 +1,16 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { AgentAdapter, AdapterRegistry } from "@kynro/adapters";
-import type { SessionEventType, TaskDetail } from "@kynro/protocol";
+import { randomUUID } from "node:crypto";
+import { implementers, memberDuties, memberMode, type MasterReply, type SessionEventType, type TaskDetail } from "@kynro/protocol";
 import { PolicyEngine } from "@kynro/policy";
 import type { SessionStore } from "@kynro/store";
 import { redactText } from "@kynro/store";
-import type { CommsAndReviewEngine, TeamPlanner, ProposedTask } from "@kynro/core";
+import type { CommsAndReviewEngine, PlanValidationResult, TeamPlanner, ProposedTask } from "@kynro/core";
+import { parseAgentJson } from "./agent-json.js";
 import {
   runGit,
   sha256,
@@ -16,6 +18,45 @@ import {
   type WorkspaceBaseline,
   type CollectedDiff,
 } from "@kynro/workspace";
+
+/** Reading a project or writing whole files can take minutes. The user can interrupt at any time. */
+const MEMBER_TIMEOUT_MS = 10 * 60_000;
+const MAX_SPEC_CHARS = 20_000;
+
+const PLAN_INSTRUCTIONS = [
+  "You are in plan mode. Read the files in the current directory to understand the project before planning.",
+  "Do not create, edit or delete files, and do not run commands that change anything.",
+  "Other agents will implement the plan. They cannot see the project: each one receives only the plan, its own task and the current contents of the files in claimedPaths. Write everything they need to know into the plan.",
+  "",
+  'Return only JSON: {"plan": "...", "tasks": [{"id", "title", "description", "ownerInstanceId", "dependsOn", "claimedPaths"}]}.',
+  "plan: Markdown with the sections Goal, Current state, Approach, Interfaces (exact signatures, data shapes and error behavior shared between tasks), Testing, and Risks.",
+  "title: one short line. id: letters, digits, - and _ only, and none of finishedTasks.",
+  "description: Markdown with the exact steps for each file, the relevant existing code and conventions, signatures, edge cases, the tests to write, and acceptance criteria.",
+  "ownerInstanceId: the one of members whose duties fit the task best. dependsOn: task ids. claimedPaths: every file the task creates or changes, tests included, relative to the project root.",
+  "A task also receives the finished files of the tasks it depends on. When there is a designer and the goal has a user interface, start with a design task that writes files such as docs/design.md, and make the tasks that build it depend on that task.",
+  "Tasks that can run at the same time must not share files. Prefer independent tasks, and as few as the goal needs.",
+  "After each task the whole suite runs with `node --test`, without node_modules, network access or writing files. It must pass before later tasks exist, so give each task its own tests.",
+  "When previousPlan is present, revise it as the goal asks.",
+].join("\n");
+
+/** The Master takes part in team work without being a member of the team. */
+const MASTER = "master";
+const MAX_CONVERSATION = 10;
+/** Files that need no tests of their own, such as a designer's. */
+const DESIGN_FILE = /\.(md|css|svg|html)$/i;
+
+const MASTER_INSTRUCTIONS = [
+  "You are the Master of a team of agents. The user talks only to you, and you hand the work to the team. You never write code or change files yourself.",
+  "The current directory is a copy of the project. Read what you need to understand the request, but do not change anything.",
+  "",
+  'Return only JSON, either {"action": "answer", "message": "..."} or {"action": "delegate", "message": "...", "goal": "..."}.',
+  "answer: for questions, and for requests so unclear that the result would depend on a guess; then ask one short question.",
+  "delegate: for everything that creates or changes files. A plan is made from goal, and the user approves it before any task runs.",
+  "goal: a complete brief for the planner, who sees neither this conversation nor the user's words: what the user wants, constraints, earlier decisions, and which roles should do which part. Do not invent requirements.",
+  "A new plan replaces every task that is not verified. When the user wants to change unfinished tasks, describe the whole goal again with the change.",
+  "message: a short reply to the user in the user's language. When delegating, say who will do what.",
+  "You cannot start or review tasks. The user does that from the menu, or with /tasks.",
+].join("\n");
 
 interface Candidate {
   baseline: WorkspaceBaseline;
@@ -37,6 +78,8 @@ export class TeamExecution {
   /** Cancels the user-visible operations in progress; replaced after every cancel. */
   private operations = new AbortController();
   private readonly scope = new AsyncLocalStorage<AbortSignal>();
+
+  private readonly conversation: Array<{ user: string; master: string }> = [];
 
   constructor(
     private readonly sessionId: string,
@@ -110,10 +153,15 @@ export class TeamExecution {
     instanceId: string,
     prompt: string,
     meta?: { phase?: string; taskId?: string; detail?: string },
+    /** A disposable copy of the project the member may read. Without it, members see only the prompt. */
+    projectCopy?: string,
   ): Promise<string> {
     const snap = this.snapshot();
-    const member = snap.team.find((m) => m.instanceId === instanceId);
-    if (!member || member.status === "unavailable") throw new Error(`Unavailable member: ${instanceId}`);
+    const isMaster = instanceId === MASTER;
+    const member = isMaster
+      ? { provider: snap.masterProvider!, model: snap.masterModel, role: MASTER, status: "ready", worktreePath: null }
+      : snap.team.find((m) => m.instanceId === instanceId);
+    if (!member?.provider || member.status === "unavailable") throw new Error(`Unavailable member: ${instanceId}`);
     const provider = member.provider;
     const policy = new PolicyEngine(snap);
     const sharing = policy.authorize({
@@ -128,6 +176,7 @@ export class TeamExecution {
       throw new Error("Provider outside background consent");
     }
 
+    const duties = memberDuties(member).instructions;
     const startTime = Date.now();
     const phase = meta?.phase ?? "working";
     this.setMemberStatus(instanceId, "busy");
@@ -147,7 +196,8 @@ export class TeamExecution {
     );
 
     // Give each participant a fresh session with only the supplied context.
-    const cwd = mkdtempSync(join(tmpdir(), "kynro-member-"));
+    const scratch = mkdtempSync(join(tmpdir(), "kynro-member-"));
+    const cwd = projectCopy ?? scratch;
     let adapter: AgentAdapter | undefined;
     try {
       adapter = this.registry.createInstance(provider, cwd);
@@ -157,14 +207,16 @@ export class TeamExecution {
         provider,
         capabilities: probe.capabilities,
         usage: probe.usage,
-        allowExperimental: false,
+        // The user already chose this agent as the Master.
+        allowExperimental: isMaster,
       });
       if (!check.ok) throw new Error(check.reason);
       await adapter.start({ cwd, readOnly: true, model: member.model });
       if (this.snapshot().masterEpoch !== snap.masterEpoch) throw new Error("Stale Master");
       const result = await adapter.send(
         {
-          prompt: `You are ${instanceId} (${member.role}). Use only the supplied context. Do not invoke tools.\n${prompt}`,
+          prompt: `You are ${instanceId} (${member.role}). ${duties ? `${duties}\n` : ""}${projectCopy ? "" : "Use only the supplied context. Do not invoke tools."}\n${prompt}`,
+          timeoutMs: MEMBER_TIMEOUT_MS,
         },
         (ev) => {
           if (ev.type === "thinking") {
@@ -250,7 +302,7 @@ export class TeamExecution {
         this.active.delete(adapter);
         await adapter.close();
       }
-      rmSync(cwd, { recursive: true, force: true });
+      rmSync(scratch, { recursive: true, force: true });
     }
   }
 
@@ -259,42 +311,116 @@ export class TeamExecution {
     await Promise.allSettled([...this.active].map((adapter) => adapter.close()));
   }
 
-  async plan(goal: string) {
+  async plan(goal: string): Promise<PlanValidationResult> {
     const snap = this.snapshot();
-    const leader = snap.team.find((member) => member.provider === snap.masterProvider);
-    if (!leader) throw new Error("Include the current Master in /dev before requesting a plan");
-    const response = await this.ask(
-      leader.instanceId,
-      [
-        "Plan the goal. Return only JSON with a tasks array. Each task needs a unique id, title, ownerInstanceId, dependsOn (task IDs), and claimedPaths (relative files). Use independent tasks where possible.",
-        JSON.stringify({
-          goal,
-          members: snap.team.map(({ instanceId, role }) => ({ instanceId, role })),
-        }),
-      ].join("\n"),
-      { phase: "planning", detail: goal },
+    const planner =
+      snap.team.find((m) => memberMode(m) === "plan" && m.status !== "unavailable") ??
+      snap.team.find((m) => m.provider === snap.masterProvider);
+    if (snap.team.length === 0) throw new Error("Form a team with /dev first");
+
+    const tasks = this.planner.listTasks();
+    // The tasks this plan is about to replace, in case the goal is a change to them.
+    const unstarted = tasks.filter((t) => ["pending", "queued", "failed", "paused"].includes(t.status));
+    const able = implementers(snap.team);
+    const input = {
+      goal,
+      members: able.map((m) => ({ instanceId: m.instanceId, role: m.role, duties: memberDuties(m).summary })),
+      finishedTasks: tasks.filter((t) => t.status === "verified").map((t) => t.id),
+      ...(unstarted.length > 0
+        ? {
+            previousPlan: {
+              plan: this.currentPlan(),
+              tasks: unstarted.map(({ id, title, description, ownerInstanceId, dependsOn, claimedPaths }) => ({
+                id, title, description, ownerInstanceId, dependsOn, claimedPaths,
+              })),
+            },
+          }
+        : {}),
+    };
+
+    const response = await this.withProjectCopy((copy) =>
+      this.ask(
+        planner?.instanceId ?? MASTER,
+        `${PLAN_INSTRUCTIONS}\n${JSON.stringify(input)}`,
+        { phase: "planning", detail: goal },
+        copy,
+      ),
     );
-    const tasks: ProposedTask[] = JSON.parse(response)?.tasks;
-    if (
-      !Array.isArray(tasks) ||
-      tasks.length > 50 ||
-      tasks.some(
-        (task) =>
-          !task ||
-          typeof task.id !== "string" ||
-          !/^[a-zA-Z0-9_-]+$/.test(task.id) ||
-          typeof task.title !== "string" ||
-          !task.title.trim() ||
-          !snap.team.some((member) => member.instanceId === task.ownerInstanceId) ||
-          !Array.isArray(task.dependsOn) ||
-          !task.dependsOn.every((dep) => typeof dep === "string") ||
-          !Array.isArray(task.claimedPaths) ||
-          !task.claimedPaths.length ||
-          !task.claimedPaths.every((path) => typeof path === "string" && path.length > 0),
-      )
-    )
-      throw new Error("Invalid Master task proposal");
-    return this.planner.proposeAndValidatePlan(tasks, { replaceUnstarted: true });
+
+    const reply = parseAgentJson(response);
+    const proposal = readTasks(reply.tasks, able.map((m) => m.instanceId));
+    const result = this.planner.proposeAndValidatePlan(proposal, { replaceUnstarted: true });
+    if (result.ok) {
+      // Saved even when empty, so that an earlier plan is never taken for this one.
+      this.store.saveArtifact({
+        sessionId: this.sessionId,
+        kind: "plan",
+        content: typeof reply.plan === "string" ? reply.plan.trim() : "",
+        artifactsDir: join(this.workspace.projectRoot, ".kynro", "artifacts"),
+      });
+    }
+    return result;
+  }
+
+  /** Gives the Master a request from the user. It answers, or returns a goal for the planner. */
+  async instruct(message: string): Promise<MasterReply> {
+    const snap = this.snapshot();
+    if (snap.team.length === 0) throw new Error("Form a team with /dev first");
+    const input = {
+      message,
+      conversation: this.conversation,
+      team: snap.team.map((m) => ({ instanceId: m.instanceId, role: m.role, duties: memberDuties(m).summary })),
+      plan: this.currentPlan(),
+      tasks: this.planner.listTasks().map(({ id, title, status, ownerInstanceId }) => ({ id, title, status, ownerInstanceId })),
+    };
+    const response = await this.withProjectCopy((copy) =>
+      this.ask(MASTER, `${MASTER_INSTRUCTIONS}\n${JSON.stringify(input)}`, { phase: "coordinating", detail: message }, copy),
+    );
+    const reply = readMasterReply(response);
+    this.conversation.push({ user: message, master: reply.message });
+    this.conversation.splice(0, this.conversation.length - MAX_CONVERSATION);
+    return reply;
+  }
+
+  /**
+   * Runs `work` with a disposable copy of the project, or none outside Git. The copy holds the last commit
+   * and verified changes; it leaves out other files, such as .env. Stray edits are lost with it.
+   */
+  private async withProjectCopy<T>(work: (copy?: string) => Promise<T>): Promise<T> {
+    if (!this.workspace.canRunParallelWorktrees().ok) return work();
+    const id = `copy-${randomUUID().slice(0, 6)}`;
+    const { path: copy } = this.workspace.createWorktree(id);
+    try {
+      for (const task of this.planner.listTasks()) {
+        if (task.status !== "verified") continue;
+        for (const { path } of this.changesOf(task.evidence?.diffArtifactId)) {
+          const source = join(this.workspace.projectRoot, path);
+          const target = join(copy, path);
+          rmSync(target, { force: true });
+          if (!existsSync(source) || !lstatSync(source).isFile()) continue;
+          mkdirSync(dirname(target), { recursive: true });
+          cpSync(source, target);
+        }
+      }
+      return await work(copy);
+    } finally {
+      this.workspace.removeWorktree(id);
+    }
+  }
+
+  private changesOf(artifactId?: string): CollectedDiff["changes"] {
+    if (!artifactId) return [];
+    return (JSON.parse(this.store.readArtifact(this.sessionId, artifactId)) as Candidate).diff.changes;
+  }
+
+  /** What the planner wrote about a task. Tasks the user typed have no specification. */
+  private specOf(task: { description?: string }): { specification?: string; plan?: string } {
+    return task.description ? { specification: task.description, plan: this.currentPlan() } : {};
+  }
+
+  /** Overview the planner wrote for the current tasks, as Markdown. */
+  currentPlan(): string {
+    return this.store.latestArtifact(this.sessionId, "plan") ?? "";
   }
 
   async runReady() {
@@ -398,7 +524,8 @@ export class TeamExecution {
         .map((t) => ({
           id: t.id,
           title: t.title,
-          diffHash: t.evidence?.diffHash,
+          ...(t.description ? { specification: t.description } : {}),
+          files: this.changesOf(t.evidence?.diffArtifactId).map(({ path, content }) => ({ path, content })),
         }));
       const messages = this.store
         .listMessages(this.sessionId)
@@ -412,12 +539,12 @@ export class TeamExecution {
       const reply = await this.ask(
         author,
         [
-          'Implement the task. Return only JSON with complete changed text files: {"files":[{"path":"...","content":"..."}]}',
-          JSON.stringify({ task: task.title, files, dependencies, messages }),
+          'Implement the task. When a specification and plan are given, follow them exactly and do not add anything they leave out. Return only JSON with complete changed text files: {"files":[{"path":"...","content":"..."}]}',
+          JSON.stringify({ task: task.title, ...this.specOf(task), files, dependencies, messages }),
         ].join("\n"),
         { phase: "implementing", taskId, detail: task.title },
       );
-      const result = JSON.parse(reply);
+      const result = parseAgentJson(reply) as { files?: Array<{ path: string; content: unknown }> };
       if (!Array.isArray(result?.files) || !result.files.length) throw new Error("No proposed files");
       for (const edit of result.files) {
         if (!lease.reserved.includes(edit?.path) || typeof edit.content !== "string")
@@ -499,7 +626,8 @@ export class TeamExecution {
           },
           (error, stdout, stderr) => {
             const output = redactText(stdout + stderr + (error?.message ?? ""));
-            const passed = /^# pass [1-9]/m.test(stdout);
+            const untested = /^# tests 0$/m.test(stdout) && diff.changes.every((c) => DESIGN_FILE.test(c.path));
+            const passed = untested || /^# pass [1-9]/m.test(stdout);
             resolve({ ok: !error && passed, output });
           },
         );
@@ -531,9 +659,10 @@ export class TeamExecution {
     const response = await this.ask(
       reviewer,
       [
-        "Independently review this candidate. Return only JSON with verdict (approved, changes_requested, rejected), diffHash and nonempty comments.",
+        "Independently review this candidate. When a specification and plan are given, check that the change fulfils them. Return only JSON with verdict (approved, changes_requested, rejected), diffHash and nonempty comments.",
         JSON.stringify({
-          task: this.planner.listTasks().find((t) => t.id === taskId)?.title,
+          task: original.title,
+          ...this.specOf(original),
           diffHash: diff.diffHash,
           changes: diff.changes,
           patch: diff.unifiedDiff,
@@ -541,7 +670,11 @@ export class TeamExecution {
       ].join("\n"),
       { phase: "reviewing", taskId, detail: original.title },
     );
-    const review = JSON.parse(response);
+    const review = parseAgentJson(response) as {
+      verdict: "approved" | "changes_requested" | "rejected";
+      comments: string;
+      diffHash?: string;
+    };
     if (
       !["approved", "changes_requested", "rejected"].includes(review?.verdict) ||
       typeof review.comments !== "string" ||
@@ -575,4 +708,51 @@ export class TeamExecution {
     });
     return { ...result, comments: review.comments };
   }
+}
+
+/** Checks the tasks a planner proposed. Tasks given to someone who does not implement are shared out instead. */
+function readTasks(raw: unknown, owners: readonly string[]): ProposedTask[] {
+  const invalid = (reason: string) => new Error(`The planner's answer cannot be used: ${reason}`);
+  if (!Array.isArray(raw) || raw.length === 0) throw invalid("it has no tasks");
+  if (raw.length > 50) throw invalid("it has more than 50 tasks");
+  const load = new Map(owners.map((id) => [id, 0]));
+  const isList = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.every((v) => typeof v === "string" && v.length > 0);
+  return raw.map((task: Partial<Record<keyof ProposedTask, unknown>> | null, i) => {
+    if (!task || typeof task.id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(task.id)) {
+      throw invalid(`task ${i + 1} has no valid id`);
+    }
+    const { id, title, description } = task;
+    const dependsOn = task.dependsOn ?? [];
+    if (typeof title !== "string" || !title.trim()) throw invalid(`${id} has no title`);
+    if (!isList(dependsOn)) throw invalid(`${id} has invalid dependencies`);
+    if (!isList(task.claimedPaths) || task.claimedPaths.length === 0) throw invalid(`${id} names no files`);
+    const named = owners.find((o) => o === task.ownerInstanceId);
+    const owner = named ?? [...load].sort((a, b) => a[1] - b[1])[0]![0];
+    load.set(owner, load.get(owner)! + 1);
+    return {
+      id,
+      title: title.trim(),
+      ...(typeof description === "string" && description.trim()
+        ? { description: redactText(description.trim(), MAX_SPEC_CHARS) }
+        : {}),
+      ownerInstanceId: owner,
+      dependsOn,
+      claimedPaths: task.claimedPaths,
+    };
+  });
+}
+
+function readMasterReply(text: string): MasterReply {
+  let reply: Record<string, unknown>;
+  try {
+    reply = parseAgentJson(text);
+  } catch {
+    // A Master that answers in plain words has answered.
+    return { message: text, goal: null };
+  }
+  const read = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  const [message, goal] = [read(reply.message), read(reply.goal)];
+  if (reply.action === "delegate" && goal) return { message, goal };
+  return { message: message || text, goal: null };
 }

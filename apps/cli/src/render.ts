@@ -128,9 +128,14 @@ export function renderHelp(opts?: RenderOptions): string {
     "  /dev [provider[/model][:role] ...] Probe and launch isolated multi-agent team",
     "  /agents                           List active team members, instance IDs, roles, and worktrees",
     "  /team model <instanceId> <model>  Update a member's model (or 'default')",
-    "  /team role <instanceId> <role>    Update team member role (lead/planner/frontend/backend/reviewer/qa)",
+    "  /team role <instanceId> <role>    Update a member's role (planner/implementer/reviewer/...)",
+    "  /role                             List roles",
+    "  /role add <name> <mode> <text>    Create a role; modes are implement, review, plan and flexible",
+    "  /role remove <name>               Remove a role you created",
+    "  /solo <message>                   Ask the Master directly while a team exists",
     "  /plan [login|custom...]           Create and validate an acyclic task DAG",
-    "  /plan --auto <goal>               Ask the Master to propose a task DAG",
+    "  /plan --auto <goal>               Write a plan directly, without the Master",
+    "  /plan --show                      Show the full plan with every task's specification",
     "  /plan --discard                   Drop every task that is not verified",
     "  /run --ready                      Run ready tasks in parallel across team members",
     "  /assign <taskId> <instanceId>     Assign task and reserve file leases",
@@ -255,17 +260,21 @@ export function renderTasks(tasks: readonly TaskNode[], opts?: RenderOptions): s
   return lines.join("\n");
 }
 
-/** Every task in full: the task list cuts long titles, and members work from the title alone. */
-export function renderTaskDetails(tasks: readonly TaskNode[], opts?: RenderOptions): string {
-  const rows = tasks.flatMap((t, i) => [
-    ...(i > 0 ? [""] : []),
-    `${style.bold(t.id)}  ${style.muted(t.status)}`,
-    t.title,
-    `${style.muted("Owner:")} ${t.ownerInstanceId ?? "unassigned"}`,
-    `${style.muted("Files:")} ${t.claimedPaths.join(", ") || "none named"}`,
-    ...(t.dependsOn.length > 0 ? [`${style.muted("After:")} ${t.dependsOn.join(", ")}`] : []),
-  ]);
-  return drawBox(style.brand(style.bold("Task Details")), rows, { columns: widthOf(opts), wrap: true });
+/** The planner's overview followed by every task in full, as Markdown. */
+export function planMarkdown(overview: string, tasks: readonly TaskNode[]): string {
+  return [
+    ...(overview ? [overview, ""] : []),
+    "# Tasks",
+    ...tasks.flatMap((t) => [
+      "",
+      `## ${t.id}: ${t.title}`,
+      `- Status: ${t.status}`,
+      `- Owner: ${t.ownerInstanceId ?? "unassigned"}`,
+      `- Files: ${t.claimedPaths.join(", ") || "none named"}`,
+      ...(t.dependsOn.length > 0 ? [`- After: ${t.dependsOn.join(", ")}`] : []),
+      ...(t.description ? ["", t.description] : []),
+    ]),
+  ].join("\n");
 }
 
 export function renderDiff(diff: string): string {

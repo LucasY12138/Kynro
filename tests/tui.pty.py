@@ -107,19 +107,23 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
                 return mark
             mark = s.send(b"/dev\r"); s.expect(b"Who should be on the team?", mark)
             choose(b"\r", b"Which models should the team use?")
-            choose(b"2", b"Model for codex (lead), member 1 of 2")
-            choose(b"small", b"clear filter"); choose(b"\r", b"Model for agy (general), member 2 of 2")
+            choose(b"2", b"Agent and model for the planner (1 of 3)")
+            choose(b"small", b"clear filter"); choose(b"\r", b"for the implementer (2 of 3)")
             # Esc goes back one member without losing the team.
-            choose(b"\x1b", b"member 1 of 2")
-            choose(b"small", b"clear filter"); choose(b"\r", b"member 2 of 2")
-            mark = choose(b"\r", b"What should the team build?")
-            assert b"/dev codex/small-1:lead agy:general" in s.out[mark:]
+            choose(b"\x1b", b"planner (1 of 3)")
+            choose(b"small", b"clear filter"); choose(b"\r", b"implementer (2 of 3)")
+            # A role can also move to another provider.
+            choose(b"flash", b"clear filter"); choose(b"\r", b"reviewer (3 of 3)")
+            choose(b"codex", b"clear filter")
+            mark = choose(b"\r", b"What should the Master have the team do?")
+            assert b"/dev codex/small-1:planner agy/flash-1:implementer codex:reviewer" in s.out[mark:]
             mark = s.send(b"/team\r"); s.expect(b"Which member do you want to change?", mark)
-            choose(b"2", b"Change agy#1"); choose(b"1", b"Which model should agy#1 use?")
-            choose(b"flash", b"clear filter"); choose(b"\r", b"agy#1 now uses flash-1")
-            mark = s.send(b"/plan\r"); s.expect(b"What should the team build?", mark)
-            choose(b"make two files\r", b"The plan has 2 tasks. Run it?")
-            choose(b"2", b"a.test.mjs")
+            choose(b"1", b"Change codex#1")
+            choose(b"2", b"Plan mode"); choose(b"\x1b", b"Change "); choose(b"\x1b", b"Which member"); choose(b"\x1b", b"Describe a task")
+            mark = s.send(b"/plan\r"); s.expect(b"What should the Master have the team do?", mark)
+            mark = choose(b"make two files\r", b"The plan has 2 tasks. Run it?")
+            assert b"The planner starts now" in s.out[mark:], "the Master hands the request to the planner"
+            choose(b"2", b"Export the number one from b.mjs")
             # A change request replaces the plan instead of adding to it.
             choose(b"3", b"What should change in the plan?")
             choose(b"merge them\r", b"The plan has 1 task. Run it?")
@@ -136,7 +140,24 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             assert exists("b.mjs")
             # Typing a request leaves the menu and keeps the text.
             choose(b"hello there", b"hello there")
-            mark = s.send(b"\r"); s.expect(b"DONE", mark)
+            mark = s.send(b"\r"); s.expect(b"Hello from the Master", mark)
+            mark = s.send(b"/solo hello\r"); s.expect(b"DONE", mark)
+            s.send(b"/quit\r"); assert s.finish() == 0
+        elif scenario == "roles":
+            def choose(keys, needle, since=0):
+                time.sleep(.7)  # menus ignore keys pressed before they could be read
+                mark = s.send(keys); s.expect(needle, mark)
+                return mark
+            # A role made here can be given to a member of a team built role by role.
+            mark = s.send(b"/role\r"); s.expect(b"Your roles", mark)
+            choose(b"\r", b"How should the new role work?"); choose(b"\r", b"Name the role")
+            choose(b"writer: Write clear documentation\r", b"Saved role writer (implement)")
+            mark = s.send(b"/dev\r"); s.expect(b"Who should be on the team?", mark)
+            choose(b"5", b"Which role should the first member have?")
+            choose(b"2", b"Add another member?"); choose(b"\x1b[A", b"Write clear documentation")
+            choose(b"\r", b"So far: designer + writer"); choose(b"\r", b"Which models should the team use?")
+            mark = choose(b"\r", b"What should the Master have the team do?")
+            assert b"/dev codex:designer codex:writer" in s.out[mark:]
             s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "sigterm":
             s.proc.send_signal(signal.SIGTERM); s.finish()

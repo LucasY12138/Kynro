@@ -9,6 +9,8 @@ import {
   type ActionKind,
   type AgentMessage,
   type AgentRole,
+  type RoleInfo,
+  type RoleMode,
   type ApprovalRecord,
   type ApprovalStatus,
   type BackgroundConsent,
@@ -1086,15 +1088,23 @@ export class SessionStore {
 
   listTeamMembers(sessionId: string): TeamMember[] {
     if (this.readOnlyRecovery) return [];
-    if (!this.listTables().includes("team_members")) return [];
+    const tables = this.listTables();
+    if (!tables.includes("team_members") || !tables.includes("roles")) return [];
     const rows = this.db
-      .prepare("SELECT * FROM team_members WHERE session_id = ? ORDER BY priority ASC, instance_id ASC")
+      .prepare(
+        `SELECT m.*, r.mode AS role_mode, r.instructions AS role_instructions
+         FROM team_members m LEFT JOIN roles r ON r.name = m.role
+         WHERE m.session_id = ? ORDER BY m.priority ASC, m.instance_id ASC`,
+      )
       .all(sessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       instanceId: String(r.instance_id),
       provider: String(r.provider) as ProviderId,
       model: r.model ? String(r.model) : null,
       role: String(r.role) as AgentRole,
+      ...(r.role_mode
+        ? { roleMode: String(r.role_mode) as RoleMode, roleInstructions: String(r.role_instructions) }
+        : {}),
       priority: Number(r.priority),
       status: String(r.status) as TeamMember["status"],
       worktreePath: r.worktree_path ? String(r.worktree_path) : null,
@@ -1182,6 +1192,34 @@ export class SessionStore {
     this.assertWritable();
     const remove = this.db.prepare("DELETE FROM tasks WHERE session_id = ? AND local_id = ?");
     for (const id of taskIds) remove.run(sessionId, id);
+  }
+
+  /** Roles the user created, shared by every session of the project. */
+  listCustomRoles(): RoleInfo[] {
+    if (this.readOnlyRecovery || !this.listTables().includes("roles")) return [];
+    const rows = this.db.prepare("SELECT * FROM roles ORDER BY rowid").all();
+    return rows.map((r) => ({
+      role: String(r.name),
+      mode: String(r.mode) as RoleMode,
+      summary: String(r.instructions),
+      instructions: String(r.instructions),
+      custom: true,
+    }));
+  }
+
+  saveCustomRole(name: string, mode: RoleMode, instructions: string): void {
+    this.assertWritable();
+    this.db
+      .prepare(
+        `INSERT INTO roles (name, mode, instructions) VALUES (?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET mode = excluded.mode, instructions = excluded.instructions`,
+      )
+      .run(name, mode, instructions);
+  }
+
+  deleteCustomRole(name: string): void {
+    this.assertWritable();
+    this.db.prepare("DELETE FROM roles WHERE name = ?").run(name);
   }
 
   deleteTeamMember(sessionId: string, instanceId: string): void {
@@ -1467,7 +1505,7 @@ export class SessionStore {
   saveArtifact(params: {
     sessionId: string;
     taskId?: string | null;
-    kind: "diff" | "test_output" | "review";
+    kind: "diff" | "test_output" | "review" | "plan";
     content: string;
     artifactsDir: string;
   }): { id: string; filePath: string; sha256: string } {
@@ -1498,6 +1536,14 @@ export class SessionStore {
       throw new Error("Task artifact changed");
     }
     return content;
+  }
+
+  /** Contents of the newest artifact of a kind, or null when there is none. */
+  latestArtifact(sessionId: string, kind: string): string | null {
+    const row = this.db
+      .prepare("SELECT id FROM artifacts WHERE session_id = ? AND kind = ? ORDER BY rowid DESC LIMIT 1")
+      .get(sessionId, kind);
+    return row ? this.readArtifact(sessionId, String(row.id)) : null;
   }
 
   createReview(params: {

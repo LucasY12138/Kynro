@@ -285,7 +285,7 @@ export class AgyAdapter implements AgentAdapter {
       const res = (await this.channel.request(
         "session/prompt",
         { sessionId, prompt: [{ type: "text", text }] },
-        120000,
+        input.timeoutMs ?? 120000,
       )) as { stopReason?: string };
       const status =
         res?.stopReason === "end_turn"

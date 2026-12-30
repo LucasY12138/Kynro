@@ -24,16 +24,16 @@ test("migrations up, down rollback, and pre-migration backup work cleanly", (t) 
 
   // Upgrade to v4 -> should create pre-migration backup
   const store2 = new SessionStore({ dbPath, migrations: MIGRATIONS });
-  assert.equal(store2.getSchemaVersion(), 4);
+  assert.equal(store2.getSchemaVersion(), 5);
   assert.ok(store2.lastBackupPath && existsSync(store2.lastBackupPath));
   assert.ok(store2.listTables().includes("action_executions"));
   assert.ok(store2.listTables().includes("turns"));
   assert.ok(store2.listTables().includes("team_members"));
   assert.ok(store2.listTables().includes("reviews"));
 
-  // Rollback from v4 -> v1 -> v0 and re-apply
+  // Rollback from v5 -> v1 -> v0 and re-apply
   const revertedTo1 = store2.migrateDown(1);
-  assert.deepEqual(revertedTo1, [4, 3, 2]);
+  assert.deepEqual(revertedTo1, [5, 4, 3, 2]);
   assert.equal(store2.getSchemaVersion(), 1);
   assert.ok(!store2.listTables().includes("action_executions"));
   assert.ok(!store2.listTables().includes("team_members"));
@@ -44,8 +44,8 @@ test("migrations up, down rollback, and pre-migration backup work cleanly", (t) 
   assert.deepEqual(store2.listTables(), ["schema_migrations"]);
 
   const reapplied = store2.migrateUp();
-  assert.deepEqual(reapplied, [1, 2, 3, 4]);
-  assert.equal(store2.getSchemaVersion(), 4);
+  assert.deepEqual(reapplied, [1, 2, 3, 4, 5]);
+  assert.equal(store2.getSchemaVersion(), 5);
   store2.close();
 });
 

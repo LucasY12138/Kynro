@@ -30,7 +30,32 @@ export type ActionKind =
   | "destructive"
   | "data_share";
 
-export type AgentRole = "lead" | "planner" | "frontend" | "backend" | "reviewer" | "qa" | "general";
+export type BuiltinRole =
+  | "lead" | "planner" | "designer" | "implementer" | "frontend" | "backend" | "reviewer" | "qa" | "general";
+
+/** A built-in role or the name of one the user created. */
+export type AgentRole = BuiltinRole | (string & {});
+
+/**
+ * What a member does in a team. `plan` members read the project and write the plan, `implement` members
+ * carry out its tasks, and `review` members check the results. `flexible` members do whatever is needed.
+ */
+export type RoleMode = "plan" | "implement" | "review" | "flexible";
+
+export interface RoleInfo {
+  role: AgentRole;
+  mode: RoleMode;
+  summary: string;
+  instructions?: string;
+  custom?: boolean;
+}
+
+/** The Master's reply to a request made to the team. */
+export interface MasterReply {
+  message: string;
+  /** Brief for the planner, or null when the Master only answered. */
+  goal: string | null;
+}
 
 export type TaskStatus =
   | "pending"
@@ -104,6 +129,9 @@ export interface TeamMember {
   provider: ProviderId;
   model: string | null;
   role: AgentRole;
+  /** Set for roles the user created. */
+  roleMode?: RoleMode;
+  roleInstructions?: string;
   priority: number;
   status: "ready" | "busy" | "unavailable" | "paused";
   worktreePath: string | null;
@@ -332,6 +360,11 @@ export type WorkerMethod =
   | "team.update"
   | "plan.create"
   | "plan.discard"
+  | "plan.show"
+  | "team.instruct"
+  | "roles.list"
+  | "role.save"
+  | "role.remove"
   | "tasks.list"
   | "task.assign"
   | "task.run"
@@ -382,6 +415,8 @@ export type ParsedCliCommand =
   | { kind: "dev"; args: string[] }
   | { kind: "agents" }
   | { kind: "team"; args: string[] }
+  | { kind: "role"; args: string[] }
+  | { kind: "solo"; text: string }
   | { kind: "plan"; args: string[] }
   | { kind: "assign"; taskId?: string; instanceId?: string }
   | { kind: "tasks" }

@@ -53,6 +53,8 @@ export interface ToolActionResult {
 export interface AdapterSendInput {
   prompt: string;
   handoffContext?: string;
+  /** How long the turn may take; adapters default to two minutes. */
+  timeoutMs?: number;
   executeTool?: (proposal: ToolActionProposal) => Promise<ToolActionResult>;
 }
 

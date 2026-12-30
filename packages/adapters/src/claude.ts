@@ -262,7 +262,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
       const timer = setTimeout(() => {
         finish({ status: "failed", responseText: responseText.trim(), failureReason: "timeout", error: "Claude turn timed out" });
-      }, 120000);
+      }, input.timeoutMs ?? 120000);
 
       this.channel!.send({
         type: "user",

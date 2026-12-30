@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KynroCli } from "@kynro/cli";
@@ -213,4 +213,162 @@ test("each team member runs on its own model", async (t) => {
   assert.equal((await cli.refreshSnapshot()).team[1].model, "small", "changing the role keeps the model");
   assert.match((await cli.executeInput("/team model codex#2 default")).output, /default model/);
   assert.equal((await cli.refreshSnapshot()).team[1].model, null);
+});
+
+test("the planner reads the project and writes a plan that implementers and reviewers receive", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "team-roles-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initFixtureGitRepo(root);
+  writeFileSync(join(root, "existing.mjs"), "export const existing = 1;\n");
+  writeFileSync(join(root, "ok.test.mjs"), 'import test from "node:test"; test("ok", () => {});');
+  assert.ok(runGit(root, ["add", "."]).ok);
+  assert.ok(runGit(root, ["commit", "-qm", "fixture"]).ok);
+  writeFileSync(join(root, ".env"), "SECRET=1");
+  const seen = [];
+  class Agent extends FakeAdapter {
+    createInstance() {
+      return new Agent({ provider: this.provider, version: this.provider === "agy" ? "1.6.5" : "0.180.0" });
+    }
+    async start(opts) {
+      this.cwd = opts.cwd;
+      return super.start(opts);
+    }
+    async send({ prompt, timeoutMs }) {
+      const input = JSON.parse(prompt.split("\n").at(-1));
+      const has = (name) => existsSync(join(this.cwd, name));
+      seen.push({ provider: this.provider, prompt, input, timeoutMs, cwd: this.cwd, project: has("existing.mjs"), env: has(".env") });
+      if (input.goal) {
+        writeFileSync(join(this.cwd, "existing.mjs"), "stray edit");
+        // Agents that use tools talk before answering, and may assign work to the planner itself.
+        return { status: "completed", responseText: `I read {the project}.\n\`\`\`json\n${JSON.stringify({
+          plan: "## Interfaces\n`feature` is the number 2.",
+          tasks: [{
+            id: "feature", title: "Add feature", description: "Export feature from feature.mjs.",
+            ownerInstanceId: "codex#1", dependsOn: [], claimedPaths: ["feature.mjs"],
+          }],
+        }, null, 2)}\n\`\`\`` };
+      }
+      const reply = input.diffHash
+        ? { verdict: "approved", diffHash: input.diffHash, comments: "Matches the plan" }
+        : { files: [{ path: "feature.mjs", content: "export const feature = 2;\n" }] };
+      return { status: "completed", responseText: JSON.stringify(reply) };
+    }
+  }
+  const registry = new AdapterRegistry();
+  registry.register(new Agent({ provider: "codex", version: "0.180.0" }));
+  registry.register(new Agent({ provider: "agy", version: "1.6.5" }));
+  const cli = new KynroCli({ projectRoot: root, registry });
+  t.after(() => cli.close());
+
+  // The planner need not be the Master (codex).
+  const dev = await cli.executeInput("/dev codex:reviewer agy:planner codex:implement codex:wizard");
+  assert.match(dev.output, /codex#2 .*role=implementer/);
+  assert.match(dev.output, /\[SKIP\] codex: Unknown role 'wizard'/);
+  await cli.executeInput("/plan --auto Add a feature");
+  const [planning] = seen;
+  assert.equal(planning.provider, "agy");
+  assert.match(planning.prompt, /plan mode/);
+  assert.deepEqual([planning.project, planning.env], [true, false], "sees committed files only");
+  assert.ok(planning.timeoutMs > 120_000);
+  assert.deepEqual(planning.input.members.map((m) => [m.instanceId, m.role]), [["codex#2", "implementer"]]);
+  assert.equal(existsSync(planning.cwd), false, "the copy is deleted");
+  assert.equal(readFileSync(join(root, "existing.mjs"), "utf8"), "export const existing = 1;\n");
+  assert.equal((await cli.tasks())[0].ownerInstanceId, "codex#2", "work goes to an implementer");
+  const shown = (await cli.executeInput("/plan --show")).output;
+  assert.match(shown, /## Interfaces/);
+  assert.match(shown, /Export feature from feature\.mjs/);
+
+  await assert.rejects(cli.executeInput("/assign feature codex#1"), /is a reviewer and does not implement/);
+  await cli.executeInput("/run feature");
+  await cli.executeInput("/review feature codex#1");
+  for (const { input, project } of seen.slice(1)) {
+    assert.equal(input.specification, "Export feature from feature.mjs.");
+    assert.match(input.plan, /`feature` is the number 2/);
+    assert.equal(project, false);
+  }
+  assert.equal(readFileSync(join(root, "feature.mjs"), "utf8"), "export const feature = 2;\n");
+
+  // A changed goal reaches the planner together with the plan it replaces.
+  await cli.executeInput("/plan --auto Another feature");
+  assert.equal(seen.at(-1).input.previousPlan, undefined);
+  assert.deepEqual(seen.at(-1).input.finishedTasks, ["feature"]);
+  await cli.executeInput("/plan --auto Another feature, but smaller");
+  assert.match(seen.at(-1).input.previousPlan.plan, /Interfaces/);
+});
+
+test("the Master delegates to a designer and a role the user created", async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "team-master-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  initFixtureGitRepo(root);
+  assert.ok(runGit(root, ["commit", "-qm", "fixture", "--allow-empty"]).ok);
+  const seen = [];
+  class Agent extends FakeAdapter {
+    createInstance() {
+      return new Agent({ provider: this.provider, version: "0.180.0" });
+    }
+    async start(opts) {
+      this.cwd = opts.cwd;
+      return super.start(opts);
+    }
+    async send({ prompt }) {
+      let input;
+      try { input = JSON.parse(prompt.split("\n").at(-1)); } catch { return { status: "completed", responseText: "solo reply" }; }
+      seen.push({ prompt, input, design: existsSync(join(this.cwd, "docs/design.md")) });
+      let reply;
+      if (input.message === "What is this?") return { status: "completed", responseText: "Plain words" };
+      if (input.message) reply = { action: "delegate", message: "The designer starts", goal: `Brief: ${input.message}` };
+      else if (input.goal) {
+        const owner = (role) => input.members.find((m) => m.role === role).instanceId;
+        reply = { plan: "Design first", tasks: [
+          { id: "design", title: "Design", description: "Design it", ownerInstanceId: owner("designer"), dependsOn: [], claimedPaths: ["docs/design.md"] },
+          { id: "page", title: "Page", description: "Build it", ownerInstanceId: owner("動畫師"), dependsOn: ["design"], claimedPaths: ["page.mjs", "page.test.mjs"] },
+        ] };
+      } else if (input.diffHash) reply = { verdict: "approved", diffHash: input.diffHash, comments: "Good" };
+      else reply = { files: input.files.map(({ path }) => ({
+        path, content: path.includes("test") ? 'import test from "node:test"; test("ok", () => {});\n' : "blue #00f\n".replace(/^/, path.endsWith("mjs") ? "// " : ""),
+      })) };
+      return { status: "completed", responseText: JSON.stringify(reply) };
+    }
+  }
+  const registry = new AdapterRegistry();
+  registry.register(new Agent({ provider: "codex", version: "0.180.0" }));
+  const cli = new KynroCli({ projectRoot: root, registry });
+  t.after(() => cli.close());
+
+  await assert.rejects(cli.executeInput("/role add planner implement Mine"), /built-in name/);
+  await assert.rejects(cli.executeInput("/role add x sleep Nap"), /Unknown mode 'sleep'/);
+  await cli.executeInput("/role add 動畫師 implement Add motion with CSS");
+  await cli.executeInput("/role add critic review Look for clutter");
+  assert.match((await cli.executeInput("/role")).output, /critic \| mode=review \| yours \| Look for clutter/);
+
+  // No planner on the team: the Master writes the plan. The reviewer by custom role takes no tasks.
+  await cli.executeInput("/dev codex:designer codex:動畫師 codex:critic");
+  const asked = await cli.executeInput("Make a page");
+  assert.match(asked.output, /\[master\] The designer starts[\s\S]*Plan validated/);
+  assert.equal(asked.goal, "Brief: Make a page");
+  assert.match(seen[0].prompt, /^You are master/);
+  assert.deepEqual(seen[0].input.team.map((m) => m.role), ["designer", "動畫師", "critic"]);
+  assert.equal(seen[1].input.goal, "Brief: Make a page");
+  assert.deepEqual(seen[1].input.members.map((m) => m.role), ["designer", "動畫師"]);
+  await assert.rejects(cli.executeInput("/assign page codex#3"), /does not implement/);
+
+  // A design needs no tests, and the next task receives its files.
+  assert.match((await cli.executeInput("/run design")).output, /passed/);
+  assert.match(seen.at(-1).prompt, /product designer/);
+  await cli.executeInput("/review design codex#3");
+  assert.match(seen.at(-1).prompt, /Look for clutter/);
+  await cli.executeInput("/run page");
+  assert.match(seen.at(-1).prompt, /Add motion with CSS/);
+  assert.deepEqual(seen.at(-1).input.dependencies[0].files, [{ path: "docs/design.md", content: "blue #00f\n" }]);
+
+  // Answers create no plan. The Master remembers the conversation and sees applied, uncommitted work.
+  assert.equal((await cli.executeInput("What is this?")).output, "[master] Plain words");
+  assert.equal(seen.at(-1).input.conversation[0].user, "Make a page");
+  assert.equal(seen.at(-1).design, true);
+  assert.match((await cli.executeInput("/solo hi")).output, /solo reply/);
+
+  await assert.rejects(cli.executeInput("/role remove critic"), /codex#3 still has this role/);
+  await cli.executeInput("/team role codex#3 reviewer");
+  await cli.executeInput("/role remove critic");
+  assert.doesNotMatch((await cli.executeInput("/role")).output, /critic/);
 });

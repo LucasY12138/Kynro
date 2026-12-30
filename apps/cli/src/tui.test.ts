@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AgentBar, canUseAltScreen, CommandMenu, Composer, drawBox, KeyParser, PromptHistory, renderApprovalCard,
-  nextStep, Picker, reviewCommands, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
+  nextStep, Picker, pickReviewer, reviewCommands, teamPicker, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
   type GuideAction, type InputEvent,
 } from "./index.js";
 import type { TaskNode, TeamMember } from "@kynro/protocol";
@@ -256,4 +256,26 @@ test("nextStep follows a plan from running to review, fixes and completion", () 
   const usedUp = nextStep(team, [task("a", "in_review", "codex#1", { reviewRound: 2 })])!;
   assert.ok(!usedUp.picker!.options.some((o) => o.value.type === "rework"), "a third review would be refused");
   assert.match(nextStep(team, [task("a", "verified", "codex#1")])!.picker!.title, /verified and applied/);
+});
+
+test("teams have a planner, implementer and reviewer, and reviewers review first", () => {
+  const probe = (provider: string, tier = "primary", available = true) =>
+    ({ provider, available, binaryFound: true, capabilities: { tier } }) as Parameters<typeof teamPicker>[0][number];
+  const snap = (masterProvider: string) =>
+    ({ masterProvider, allowedProviders: ["codex", "agy", "claude"] }) as Parameters<typeof teamPicker>[1];
+  const firstTeam = (...args: Parameters<typeof teamPicker>) => {
+    const action = teamPicker(...args).options[0]!.value;
+    const start = action.type === "pick" ? action.picker.options[0]!.value : null;
+    return start?.type === "commands" ? start.commands[0] : null;
+  };
+  const all = [probe("codex"), probe("agy"), probe("claude", "experimental")];
+  assert.equal(firstTeam(all, snap("codex")), "/dev codex:planner codex:implementer agy:reviewer");
+  assert.equal(firstTeam(all, snap("claude")), "/dev codex:planner codex:implementer agy:reviewer");
+  assert.equal(firstTeam([probe("agy")], snap("agy")), "/dev agy:planner agy:implementer agy:reviewer");
+  assert.equal(teamPicker([probe("codex", "primary", false)], snap("codex")).options.length, 1, "only a custom team is left");
+
+  const member = (instanceId: string, role: string) =>
+    ({ instanceId, provider: instanceId.split("#")[0], role, status: "ready" }) as TeamMember;
+  const team = [member("agy#1", "planner"), member("codex#1", "implementer"), member("codex#2", "reviewer")];
+  assert.equal(pickReviewer({ id: "a", ownerInstanceId: "codex#1" } as TaskNode, team)?.instanceId, "codex#2");
 });

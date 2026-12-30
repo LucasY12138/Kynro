@@ -315,4 +315,18 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE tasks DROP COLUMN local_id;
     `,
   },
+  {
+    version: 5,
+    name: "0005_custom_roles",
+    upSql: `
+      CREATE TABLE roles (
+        name TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        instructions TEXT NOT NULL
+      );
+    `,
+    downSql: `
+      DROP TABLE roles;
+    `,
+  },
 ];

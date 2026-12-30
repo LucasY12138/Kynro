@@ -153,8 +153,9 @@ In full screen you only need `/dev`: choose a team and, if you like, a model for
 The same steps as commands. Launch an isolated team—including multiple instances of the same provider (`codex#1`, `codex#2`) or mixed providers:
 
 ```text
-kynro> /dev codex:backend agy:frontend
+kynro> /dev codex:planner codex:implementer agy:implementer agy:reviewer
 kynro> /plan --auto Implement login in frontend.ts and backend.ts
+kynro> /plan --show
 kynro> /tasks
 kynro> /chat agy#1 Use AUTH_401 for invalid credentials
 kynro> /broadcast Contract v1 locked; ready for integration
@@ -162,6 +163,10 @@ kynro> /discuss Should refresh tokens rotate on every login?
 kynro> /run --ready
 kynro> /review <taskId> <reviewerId>
 ```
+
+Roles decide how a member works. A `planner` reads a disposable copy of the last commit and writes a detailed plan; an `implementer` receives that plan with the specification of its task; a `reviewer` checks the change against both. Planners and reviewers are never given tasks. Without a planner, the Master plans.
+
+Once a team exists, plain text goes to the Master, which answers or hands the work to the planner; nothing runs until you approve the plan. `/solo <message>` reaches the Master without the team. A `designer` writes design files that later tasks receive. Create your own roles with `/role`, e.g. `/role add security review Look for injection and leaked secrets`.
 
 Check the task IDs, owners and paths in `/tasks` before running a wave. Choose a reviewer other than the assigned author. Repeat `/run --ready` after reviewing the prerequisites. For a single task, use `/plan <goal>` and `/run task-1 src/example.mjs`.
 
@@ -217,7 +222,7 @@ kynro --session <sessionId>
 | --- | --- |
 | **Diagnostics & Auth** | `/help`, `/doctor`, `/connect [provider]`, `/status`, `/usage` |
 | **Master & Settings** | `/model [provider[/model]]`, `/settings [forbid-extra-cost on\|off \| allow-experimental on\|off \| allow-provider <name>]` |
-| **Team & Planning** | `/dev [provider[/model][:role] ...]`, `/agents`, `/team [model\|role <instanceId> <value>]`, `/plan [--auto <goal>\|--discard\|login\|<task>]`, `/assign <taskId> <instanceId>`, `/tasks` |
+| **Team & Planning** | `/dev [provider[/model][:role] ...]`, `/agents`, `/team [model\|role <instanceId> <value>]`, `/role [add <name> <mode> <text>\|remove <name>]`, `/solo <message>`, `/plan [--auto <goal>\|--show\|--discard\|login\|<task>]`, `/assign <taskId> <instanceId>`, `/tasks` |
 | **Messaging & Review** | `/chat <instanceId> <msg>`, `/broadcast <msg>`, `/discuss <topic>`, `/review <taskId> <reviewerId>` |
 | **Approvals & Lifecycle** | `/approve <id>`, `/deny <id> [reason]`, `/background [minutes] --confirm`, `/resume [sessionId]`, `/stop`, `/quit` |
 

@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseCliInput, type ApprovalRecord, type ModelInfo, type ProviderId, type SessionEvent, type TaskNode, type TurnSummary, type UsageReading } from "@kynro/protocol";
 import type { KynroCli } from "../app.js";
-import { renderApprovalCard, renderDiff, renderTaskDetails, renderTurnFooter } from "../render.js";
+import { renderApprovalCard, renderDiff, renderTurnFooter } from "../render.js";
 import { AgentBar } from "./agent-bar.js";
 import { CommandMenu } from "./command-menu.js";
 import { Composer, PromptHistory } from "./composer.js";
@@ -11,7 +11,7 @@ import { Picker } from "./picker.js";
 import { Screen, type Frame, type ScreenOptions } from "./screen.js";
 import { formatDuration, oneLine, providerColor, sanitizeTerminalText, style, truncateVisible, visibleWidth } from "./theme.js";
 import {
-  assigneePicker, changeModelPicker, goalAsk, memberModelPicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, reviewerPicker, teamPicker,
+  assigneePicker, buildTeamPicker, changeModelPicker, goalAsk, memberModelPicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, reviewerPicker, rolesPicker, teamPicker,
   type GuideAction, type GuidePicker, type GuideStep,
 } from "./team-guide.js";
 import { Transcript } from "./transcript.js";
@@ -138,6 +138,10 @@ export class FullscreenApp {
     if (history.length > 0) {
       this.transcript.add("notice", `Resumed ${snap?.sessionId}. Long prompts and responses above are excerpts.`);
     }
+    this.cli.onMasterReply = (text) => {
+      this.transcript.add("styled", text);
+      this.screen.update();
+    };
     this.nextApproval();
     this.agents.setChecking(true);
     void this.cli
@@ -239,12 +243,15 @@ export class FullscreenApp {
       case "team":
         if (command.args.length === 0) {
           if (team.length === 0) return this.openTeam();
-          return this.open(membersPicker(team));
+          return this.open(membersPicker(team, await this.cli.roles()));
         }
         if (command.args[0] === "model" && command.args.length === 2) {
           const member = team.find((m) => m.instanceId === command.args[1]);
           if (member) return this.perform({ type: "changeModel", member });
         }
+        break;
+      case "role":
+        if (command.args.length === 0) return this.open(rolesPicker(await this.cli.roles()));
         break;
       case "plan":
         if (command.args.length === 0) return team.length > 0 ? this.perform(goalAsk()) : this.openTeam();
@@ -273,10 +280,12 @@ export class FullscreenApp {
     this.picker = null;
     let exit = false;
     let ok = true;
+    let delegated: string | null = null;
     for (const input of inputs) {
       const result = await this.execute(input);
       exit = result.exit;
       ok = result.ok;
+      delegated = result.goal;
       if (exit || this.cancelling || (!ok && !opts.keepGoing)) break;
     }
     const cancelled = this.cancelling;
@@ -293,27 +302,31 @@ export class FullscreenApp {
     this.refreshUsage(this.agents.connected);
 
     const last = parseCliInput(inputs.at(-1)!);
-    if (TEAM_COMMANDS.has(last.kind)) {
-      const goal = /^\/plan\s+--auto\s+([\s\S]+)/.exec(inputs.at(-1)!)?.[1] ?? null;
+    const toMaster = last.kind === "prompt" && (this.cli.snapshot?.team.length ?? 0) > 0;
+    if (TEAM_COMMANDS.has(last.kind) || toMaster) {
+      const goal = delegated ?? /^\/plan\s+--auto\s+([\s\S]+)/.exec(inputs.at(-1)!)?.[1] ?? null;
       if (goal && ok) this.goal = goal;
-      if (cancelled) await this.refreshStep().catch(() => {});
+      // A menu after every answer would interrupt a conversation with the Master.
+      if (cancelled || (toMaster && !delegated)) await this.refreshStep().catch(() => {});
       else if (goal && !ok) this.offer(planFailedPicker(goal));
       else await this.guide(true).catch(() => {});
     }
     this.screen.update();
   }
 
-  private async execute(input: string): Promise<{ ok: boolean; exit: boolean }> {
+  private async execute(input: string): Promise<{ ok: boolean; exit: boolean; goal: string | null }> {
     const sessionBefore = this.cli.sessionId;
     this.streamed = "";
     this.transcript.add("user", input);
     this.transcript.toBottom();
     let exit = false;
     let ok = true;
+    let goal: string | null = null;
     try {
       const result = await this.cli.executeInput(input, this.contentWidth());
       exit = result.shouldExit ?? false;
-      ok = !result.output.startsWith("[ERR]");
+      ok = !result.output.startsWith("[ERR]") && !result.failed;
+      goal = result.goal ?? null;
       if (this.cli.sessionId !== sessionBefore) this.showSession();
       if (result.summary) {
         this.settleResponse(result.summary);
@@ -327,7 +340,7 @@ export class FullscreenApp {
       if (this.cancelling) this.transcript.add("notice", "Interrupted.");
       else this.transcript.add("error", (error as Error).message);
     }
-    return { ok, exit };
+    return { ok, exit, goal };
   }
 
   // ---- Menus -----------------------------------------------------------------------------
@@ -404,12 +417,15 @@ export class FullscreenApp {
   }
 
   private async openMemberModels(
-    provider: string,
-    build: (models: ModelInfo[]) => GuidePicker,
+    providers: readonly string[],
+    build: (catalog: Array<{ provider: string; models: ModelInfo[] }>) => GuidePicker,
     back: GuidePicker[],
   ): Promise<void> {
-    const models = await this.load(`Loading ${provider} models…`, () => this.cli.models(provider));
-    if (models) this.open(build(models), back);
+    const catalog = await this.load("Loading models…", () =>
+      // One provider failing to list its models must not hide the others; its default still works.
+      Promise.all(providers.map(async (provider) => ({ provider, models: await this.cli.models(provider).catch(() => []) }))),
+    );
+    if (catalog) this.open(build(catalog), back);
     else if (back.length > 0) this.open(back.at(-1)!, back.slice(0, -1));
   }
 
@@ -442,13 +458,6 @@ export class FullscreenApp {
         return;
       case "pick":
         return this.open(action.picker, back);
-      case "details": {
-        const { tasks } = this;
-        this.transcript.add("styled", "", {
-          view: (width) => renderTaskDetails(tasks, { styled: true, columns: width }),
-        });
-        return this.guide();
-      }
       case "diff":
         await this.showDiffs(action.taskIds);
         return this.guide();
@@ -457,12 +466,16 @@ export class FullscreenApp {
       case "team":
         return this.openTeam();
       case "memberModels": {
-        const { members, index } = action;
-        return this.openMemberModels(members[index]!.provider, (m) => memberModelPicker(members, index, m), back);
+        const { members, index, providers } = action;
+        return this.openMemberModels(providers, (catalog) => memberModelPicker(members, index, catalog), back);
+      }
+      case "buildTeam": {
+        const { members, providers } = action;
+        return this.open(buildTeamPicker(members, providers, await this.cli.roles()), back);
       }
       case "changeModel": {
         const { member } = action;
-        return this.openMemberModels(member.provider, (m) => changeModelPicker(member, m), back);
+        return this.openMemberModels([member.provider], (catalog) => changeModelPicker(member, catalog[0]!.models), back);
       }
       case "provider":
         return this.openModels(action.provider, back);

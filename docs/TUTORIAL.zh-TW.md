@@ -44,7 +44,7 @@ Kynro 是在終端機執行的「AI 團隊指揮台」。它本身**不是 AI，
 | 終端機（Terminal） | 用文字輸入指令的視窗。macOS 按 `⌘ + 空白鍵`，搜尋 `Terminal` 即可開啟 |
 | CLI | 在終端機使用的程式 |
 | Provider | AI 供應方：`codex`、`agy`（Antigravity）、`claude` |
-| Master | 目前負責跟你對話、制定計劃的主 AI |
+| Master | 跟你對話的主 AI。組隊後，它把你的要求分派給團隊 |
 | 成員 ID | 團隊中每個 AI 的名字，如 `codex#1`、`agy#1` |
 | Session | 一次工作記錄，可以稍後恢復 |
 | Commit | Git 的「存檔點」 |
@@ -280,7 +280,7 @@ git commit -m "Add greet function"
 ```text
 /dev        組隊
   ↓
-/plan       主 AI 拆分任務
+說出要求     Master 交給 planner 寫計劃並拆分任務
   ↓
 /tasks      你檢查計劃
   ↓
@@ -297,7 +297,7 @@ git commit  你檢查並存檔
 
 - 專案是 Git repository，並且至少有一個 commit。
 - 目標檔案沒有未 commit 的修改。
-- 測試可以用 `node --test` 執行，**至少有一個測試，而且全部通過**。
+- 測試可以用 `node --test` 執行，**至少有一個測試，而且全部通過**。只有 `.md`、`.css`、`.svg`、`.html` 的設計任務可以沒有測試。
 - 測試在受限環境執行：不能依賴 `node_modules`、寫入檔案、啟動其他程式，也可能不能使用網絡。
 - 成員只處理文字檔案。
 
@@ -319,45 +319,63 @@ git commit  你檢查並存檔
 
 ```text
 Who should be on the team?
-❯ 1. codex + agy     Both write, and review each other
-  2. codex ×2 + agy  More in parallel; uses more quota
-  3. codex ×2        One provider; both share its limits
-  4. Custom team     Choose the agents and roles yourself
+❯ 1. Planner + implementer + reviewer              codex plans and implements, agy reviews
+  2. Planner + designer + implementer + reviewer   For anything with a user interface
+  3. Planner + 2 implementers + reviewer           More in parallel; uses more quota
+  4. Two members, no fixed roles                   Both implement, and review each other
+  5. Custom team                                   Choose every role yourself, including your own roles
 ```
 
-新手選第 1 項。只有一個 plan 就選 `×2`，讓兩個成員互相審查。畫面只會列出你能用的組合。
+新手選第 1 項。每個角色都有自己的工作模式：
+
+| 角色 | 模式 | 做什麼 |
+| --- | --- | --- |
+| `planner` | 規劃 | 閱讀專案，寫出詳細計劃。只能規劃，不會修改你的檔案 |
+| `designer` | 執行 | 先決定版面、顏色、字型和文案，寫成設計檔案，讓 `implementer` 照着做 |
+| `implementer` | 執行 | 收到完整計劃和自己任務的規格，按計劃寫程式和測試 |
+| `reviewer` | 審查 | 對照計劃檢查修改，不寫程式 |
+
+只有一個 plan 也可以，各個角色會由同一個 AI 的不同成員擔任。
 
 接着選擇模型：
 
 - **Default models**：使用各 AI 的預設模型。新手直接按 `Enter`。
-- **Choose for each member**：逐個成員選模型。例如讓負責規劃的 `lead` 用較強的模型，其他成員用較快、較省額度的模型。
+- **Choose for each member**：逐個角色選 AI 和模型。例如 `planner` 用最強的模型，`implementer` 用較快、較省額度的模型，`reviewer` 用另一家的模型。
 
-之後想更改，輸入 `/team`，選擇成員，再選 **Model** 或 **Role**。`/model` 只改變單人對話的模型，不影響團隊成員。
+之後想更改，輸入 `/team`，選擇成員，再選 **Model** 或 **Role**。`/model` 改變 Master 的模型，不影響團隊成員。
 
 在 macOS 或 tmux，Kynro 會為每個成員打開監看視窗，系統詢問權限時可以允許。
 
-#### 步驟 2：輸入目標
+#### 步驟 2：告訴 Master 你的要求
 
-組隊後，輸入框會變成目標輸入框。貼上以下**一整段**文字再按 `Enter`：
+組隊後，你只需要跟 **Master** 說話，不用輸入指令。Master 不寫程式，它會：
+
+- 你問問題時，直接回答。
+- 你要求做事時，整理需求交給 `planner`，再按角色把任務分派給成員。
+- 要求太含糊時，先問你一個問題。
+
+任何任務都要你確認計劃後才會執行。想暫時跳過團隊，直接叫 Master 動手，用 `/solo <要求>`。
+
+貼上以下**一整段**文字再按 `Enter`：
 
 ```text
-用 JavaScript ES modules 製作計算機，只用 Node 內建模組。分成三個任務：(1) add.mjs 匯出 add(a,b)，測試在 add.test.mjs；(2) multiply.mjs 匯出 multiply(a,b)，測試在 multiply.test.mjs；(3) calculator.mjs 匯出 calculate(op,a,b)，op 是 "add" 或 "multiply"，從 ./add.mjs 和 ./multiply.mjs 匯入函式，其他 op 要拋出 Error，測試在 calculator.test.mjs。任務 1 和 2 互相獨立，由不同成員負責；任務 3 依賴 1 和 2。每個任務的 claimedPaths 要包含自己的程式和測試檔。每個任務標題要寫清楚檔名、函式簽名和行為。
+用 JavaScript ES modules 製作計算機，只用 Node 內建模組。分成三個任務：(1) add.mjs 匯出 add(a,b)，測試在 add.test.mjs；(2) multiply.mjs 匯出 multiply(a,b)，測試在 multiply.test.mjs；(3) calculator.mjs 匯出 calculate(op,a,b)，op 是 "add" 或 "multiply"，從 ./add.mjs 和 ./multiply.mjs 匯入函式，其他 op 要拋出 Error，測試在 calculator.test.mjs。任務 1 和 2 互相獨立，由不同成員負責；任務 3 依賴 1 和 2。每個任務的 claimedPaths 要包含自己的程式和測試檔。每個任務的規格要寫清楚檔名、函式簽名和行為。
 ```
 
 #### 步驟 3：檢查並執行計劃
 
-主 AI 拆分任務後，會出現：
+Master 回覆後，`planner` 會先閱讀專案（已 commit 的檔案，以及團隊已寫入的成果），再寫出計劃，可能需要幾分鐘。完成後會出現：
 
 | 選項 | 作用 |
 | --- | --- |
 | **Run the plan** | 執行所有可以開始的任務 |
-| **View full details** | 查看每個任務的完整內容、負責人和檔案 |
-| **Change the plan** | 輸入想修改的地方，由主 AI 重新規劃 |
+| **View the plan** | 查看完整計劃，包括做法、介面和每個任務的詳細規格 |
+| **Change the plan** | 輸入想修改的地方，由 `planner` 修訂原有計劃 |
 | **Reassign a task** | 更換負責人 |
 | **Discard the plan** | 拒絕計劃 |
 | **Not now** | 稍後再決定 |
 
-先選 **View full details** 看清楚任務標題，沒問題再選 **Run the plan**。
+先選 **View the plan** 仔細看一次，用滑鼠滾輪或 `PgUp` 捲動。沒問題再選 **Run the plan**。`implementer` 會照計劃執行，所以計劃越準確，結果越好。
 
 #### 步驟 4：審查並寫入
 
@@ -396,14 +414,34 @@ git commit -m "Add calculator"
 選單執行的其實就是這些指令，你也可以直接輸入：
 
 ```text
-/dev codex:lead agy:backend
-/plan --auto <目標>
+/dev codex:planner codex:implementer agy:reviewer
+/plan --auto <目標>        跳過 Master，直接交給 planner
+/plan --show
 /tasks
 /run --ready
 /review add agy#1
 ```
 
-格式是 `/dev <AI>:<角色>`，指定模型就寫成 `/dev <AI>/<模型>:<角色>`，可用角色有 `lead`、`planner`、`frontend`、`backend`、`reviewer`、`qa`、`general`。團隊必須包含目前的 Master，審查者不能是作者。不想打開監看視窗，就在 `/dev` 後加 `--no-terminal`。使用 `--no-alt-screen` 時沒有選單，Kynro 會改為顯示 `Next:` 和下一個指令。
+格式是 `/dev <AI>:<角色>`，指定模型就寫成 `/dev <AI>/<模型>:<角色>`，主要角色是 `planner`、`designer`、`implementer`、`reviewer`。另外 `frontend`、`backend`、`qa` 是專門的執行者，`lead`、`general` 可以執行和審查。團隊沒有 `planner` 時由 Master 規劃。審查者不能是作者。不想打開監看視窗，就在 `/dev` 後加 `--no-terminal`。使用 `--no-alt-screen` 時沒有選單，Kynro 會改為顯示 `Next:` 和下一個指令。
+
+#### 進階：建立自己的角色
+
+輸入 `/role`，選 **Create a role**，再選工作模式：
+
+| 模式 | 適合 |
+| --- | --- |
+| `implement` | 接收任務並寫檔案，例如文件撰寫、動畫 |
+| `review` | 審查成果，例如資安、無障礙 |
+| `plan` | 閱讀專案並寫計劃 |
+| `flexible` | 可以執行，也可以審查 |
+
+然後輸入名稱和職責，角色名稱可以用中文：
+
+```text
+資安審查: 檢查注入攻擊、洩漏的密鑰和不安全的輸入
+```
+
+之後在 `/dev` 的 **Custom team** 逐個選角色組隊，或用 `/team` 把角色交給現有成員。每個成員都會收到你寫的職責說明，Master 和 `planner` 也會按職責分派工作。角色儲存在這個專案，下次打開仍然可用。
 
 ### 7.4 跟團隊溝通
 
@@ -454,13 +492,12 @@ git commit -m "Add calculator"
 
 ### 團隊模式要寫得更詳細
 
-團隊成員**看不到整個專案**。規劃者只收到你的目標和成員名單；執行者只收到任務標題、自己負責的檔案和最近訊息。所以要在目標中寫明：
+`planner` 會閱讀專案中已 commit 的檔案，但 `implementer` **看不到整個專案**，只收到計劃、任務規格、自己負責的檔案和最近訊息。目標寫得越清楚，計劃越準確。盡量寫明：
 
 - 準確的檔案路徑。
 - 函式名稱、參數和回傳值。
 - 哪些任務可以同時做，哪些有先後次序。
 - 每個任務要有自己的測試檔。
-- 要求規劃者把這些細節寫進任務標題。
 
 不熟悉專案？先用單人模式問：
 
@@ -472,7 +509,7 @@ git commit -m "Add calculator"
 ### 可直接套用的範本
 
 ```text
-/plan --auto 目標：<一句話>。只用 Node 內建模組。任務 A：在 <檔案> 實作 <函式簽名和行為>，測試在 <測試檔>。任務 B：在 <檔案> 實作 <函式簽名和行為>，測試在 <測試檔>。A 和 B 獨立，由不同成員負責。任務 C：在 <檔案> 整合 A 和 B，測試在 <測試檔>，依賴 A 和 B。每個任務標題要包含完整檔名、介面和行為，claimedPaths 包含程式及測試檔。
+/plan --auto 目標：<一句話>。只用 Node 內建模組。任務 A：在 <檔案> 實作 <函式簽名和行為>，測試在 <測試檔>。任務 B：在 <檔案> 實作 <函式簽名和行為>，測試在 <測試檔>。A 和 B 獨立，由不同成員負責。任務 C：在 <檔案> 整合 A 和 B，測試在 <測試檔>，依賴 A 和 B。每個任務的規格要包含完整檔名、介面和行為，claimedPaths 包含程式及測試檔。
 ```
 
 ---
@@ -486,7 +523,7 @@ git commit -m "Add calculator"
 
 ```text
 /dev codex:lead agy:frontend
-/plan --auto 製作登入驗證邏輯，只用 Node 內建模組。任務一：validate.mjs 匯出 validateLogin({email,password})，回傳錯誤碼陣列，可能值是 EMAIL_INVALID 和 PASSWORD_SHORT（少於 8 字元），測試在 validate.test.mjs。任務二：messages.mjs 匯出 toMessage(code)，把這兩個錯誤碼轉成中文訊息，未知代碼回傳「未知錯誤」，測試在 messages.test.mjs。兩個任務獨立，由不同成員負責，標題要包含完整規格。
+/plan --auto 製作登入驗證邏輯，只用 Node 內建模組。任務一：validate.mjs 匯出 validateLogin({email,password})，回傳錯誤碼陣列，可能值是 EMAIL_INVALID 和 PASSWORD_SHORT（少於 8 字元），測試在 validate.test.mjs。任務二：messages.mjs 匯出 toMessage(code)，把這兩個錯誤碼轉成中文訊息，未知代碼回傳「未知錯誤」，測試在 messages.test.mjs。兩個任務獨立，由不同成員負責。
 ```
 
 ### 範例 B：替現有程式補測試
@@ -611,9 +648,9 @@ kynro --session sess_xxxxxxxx
 | `[AUTH_REQUIRED]` | 執行 `codex login` 或 `agy login`，再執行 `kynro doctor` |
 | 已登入但不能改檔案 | 執行 `kynro doctor`。如果 `highRiskDisabled=true`，代表 CLI 版本未經驗證，請看顯示的支援範圍 |
 | 組隊時 Claude 顯示 `[SKIP]` | 正常，目前不能加入團隊，請用 `codex` 和 `agy` |
-| `Include the current Master in /dev...` | 團隊缺少目前的 Master。例如 Master 是 Codex，就執行 `/dev codex:lead agy:backend` |
+| `... does not implement tasks` | `planner` 和 `reviewer` 不執行任務。選 `implementer`，或用 `/team` 更改角色 |
 | `Git repository has no commits yet` | 執行 `git add .` 和 `git commit -m "Initial commit"`，然後重新 `/dev` |
-| `Invalid Master task proposal` 或 JSON 錯誤 | AI 回覆格式不正確。再執行一次，或把目標寫得更簡單清楚 |
+| `The planner's answer cannot be used...` 或 `requested JSON format` | AI 回覆格式不正確。再執行一次，或把目標寫得更簡單清楚 |
 | `Existing user change: ...` | 目標檔案有未存檔修改，先 commit |
 | `Tests failed` | 看錯誤內容，用 `/chat` 告訴作者，再執行 `/run <任務ID>` |
 | 測試在本機通過，在團隊模式失敗 | 測試可能用了 `node_modules`、網絡、寫檔或子程序，見[使用條件](#team) |
@@ -651,11 +688,15 @@ kynro --session sess_xxxxxxxx
 | `/help`、`/status`、`/doctor`、`/usage` | 說明、狀態、診斷、額度 |
 | `/connect [provider]` | 登入說明 |
 | `/model` | 用選單選擇 Master 和模型（也可用 `/model provider/model`） |
-| `/dev` | 用選單組隊（也可用 `/dev codex:lead agy:backend`） |
+| `/dev` | 用選單組隊（也可用 `/dev codex:planner codex:implementer agy:reviewer`） |
 | `/agents` | 查看成員 |
 | `/team` | 用選單更改成員的模型或角色（也可用 `/team model <成員> <模型>`、`/team role <成員> <角色>`） |
-| `/plan --auto <目標>` | AI 自動拆分任務 |
+| 直接輸入文字 | 組隊後交給 Master 回答或分派；未組隊時由 Master 自己完成 |
+| `/solo <要求>` | 組隊後仍由 Master 自己完成 |
+| `/role` | 建立、修改或移除自己的角色 |
+| `/plan --auto <目標>` | 跳過 Master，直接寫計劃 |
 | `/plan <任務>` | 建立單一任務 |
+| `/plan --show` | 顯示完整計劃 |
 | `/plan --discard` | 丟棄所有未完成審查的任務 |
 | `/tasks` | 查看任務，並打開下一步選單 |
 | `/assign <任務> <成員>` | 更換負責人 |

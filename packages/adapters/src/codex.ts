@@ -339,7 +339,7 @@ export class CodexAdapter implements AgentAdapter {
           error: "Codex turn timed out",
           failureReason: "timeout",
         });
-      }, 120000);
+      }, input.timeoutMs ?? 120000);
 
       this.channel!.request("turn/start", {
         threadId,

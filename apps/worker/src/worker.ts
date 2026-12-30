@@ -8,7 +8,6 @@ import {
   PROTOCOL_VERSION,
   validateSchema,
   workerRequestSchema,
-  type AgentRole,
   type BackgroundConsent,
   type ProviderId,
   type SessionEvent,
@@ -510,8 +509,7 @@ export class SessionWorker {
         if (params.model !== undefined) {
           return this.planner.updateMemberModel(instanceId, params.model === null ? null : String(params.model));
         }
-        const role = String(params.role ?? "general") as AgentRole;
-        return this.planner.updateMemberRole(instanceId, role);
+        return this.planner.updateMemberRole(instanceId, String(params.role ?? "general"));
       }
 
       case "plan.create": {
@@ -525,6 +523,21 @@ export class SessionWorker {
 
       case "plan.discard":
         return this.planner.discardPlan();
+
+      case "team.instruct":
+        return this.team.cancellable(() => this.team.instruct(String(params.message ?? "")));
+
+      case "roles.list":
+        return this.planner.listRoles();
+
+      case "role.save":
+        return this.planner.saveRole(String(params.name ?? ""), String(params.mode ?? ""), String(params.instructions ?? ""));
+
+      case "role.remove":
+        return this.planner.removeRole(String(params.name ?? ""));
+
+      case "plan.show":
+        return this.team.currentPlan();
 
       case "task.show":
         return this.team.show(String(params.taskId ?? ""));

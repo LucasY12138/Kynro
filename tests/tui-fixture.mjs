@@ -15,10 +15,14 @@ function teamReply(prompt) {
   let input;
   try { input = JSON.parse(prompt.split("\n").at(-1)); } catch { return null; }
   let reply;
-  if (input.goal) {
+  if (input.message) {
+    reply = input.message.includes("hello")
+      ? { action: "answer", message: "Hello from the Master" }
+      : { action: "delegate", message: "The planner starts now", goal: `Goal: ${input.message}` };
+  } else if (input.goal) {
     const split = input.goal.includes("merge") ? ["c"] : ["a", "b"];
-    reply = { tasks: split.map((id, i) => ({
-      id, title: `write ${id}`, dependsOn: [], claimedPaths: [`${id}.mjs`, `${id}.test.mjs`],
+    reply = { plan: "# Approach\n\nKeep it small.", tasks: split.map((id, i) => ({
+      id, title: `write ${id}`, description: `Export the number one from ${id}.mjs.`, dependsOn: [], claimedPaths: [`${id}.mjs`, `${id}.test.mjs`],
       ownerInstanceId: input.members[i % input.members.length].instanceId,
     })) };
   } else if (input.diffHash) {

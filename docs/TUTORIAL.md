@@ -44,7 +44,7 @@ A few words to know first:
 | Terminal | A window where you type commands. On macOS press `⌘ + Space` and search for `Terminal` |
 | CLI | A program you use in the terminal |
 | Provider | The AI supplier: `codex`, `agy` (Antigravity) or `claude` |
-| Master | The lead AI that currently talks to you and makes plans |
+| Master | The lead AI that talks to you. Once you have a team, it hands your requests to the members |
 | Member ID | The name of each AI on the team, such as `codex#1` or `agy#1` |
 | Session | A saved record of your work that you can resume later |
 | Commit | A save point in Git |
@@ -280,7 +280,7 @@ git commit -m "Add greet function"
 ```text
 /dev        form a team
   ↓
-/plan       the lead AI splits the work into tasks
+your words  the Master has the planner write a plan and split it into tasks
   ↓
 /tasks      you check the plan
   ↓
@@ -297,7 +297,7 @@ The key point: **after `/run`, your project has not changed. Files are written o
 
 - The project is a Git repository with at least one commit.
 - The target files have no uncommitted changes.
-- Tests run with `node --test`. **There must be at least one test, and all must pass.**
+- Tests run with `node --test`. **There must be at least one test, and all must pass.** Design tasks with only `.md`, `.css`, `.svg` or `.html` files need none.
 - Tests run in a restricted environment. They cannot rely on `node_modules`, write files or start other programs, and may have no network access.
 - Members work on text files only.
 
@@ -319,45 +319,63 @@ Choose a team:
 
 ```text
 Who should be on the team?
-❯ 1. codex + agy     Both write, and review each other
-  2. codex ×2 + agy  More in parallel; uses more quota
-  3. codex ×2        One provider; both share its limits
-  4. Custom team     Choose the agents and roles yourself
+❯ 1. Planner + implementer + reviewer              codex plans and implements, agy reviews
+  2. Planner + designer + implementer + reviewer   For anything with a user interface
+  3. Planner + 2 implementers + reviewer           More in parallel; uses more quota
+  4. Two members, no fixed roles                   Both implement, and review each other
+  5. Custom team                                   Choose every role yourself, including your own roles
 ```
 
-Beginners should pick option 1. With one plan, pick the `×2` option so two members can review each other. Only teams you can use are listed.
+Beginners should pick option 1. Each role works in its own mode:
+
+| Role | Mode | What it does |
+| --- | --- | --- |
+| `planner` | Plan | Reads the project and writes a detailed plan. It never changes your files |
+| `designer` | Implement | Decides layout, colors, type and wording first, as design files that the `implementer` follows |
+| `implementer` | Implement | Receives the full plan and the specification of its task, and writes code and tests to match |
+| `reviewer` | Review | Checks the changes against the plan and writes no code |
+
+One plan is enough: separate members of the same AI take the roles.
 
 Next, choose the models:
 
 - **Default models** uses whatever each AI is set to use. Beginners can just press `Enter`.
-- **Choose for each member** asks for one member at a time. For example, give the planning `lead` a stronger model and the others a faster one that uses less of your limits.
+- **Choose for each member** asks for the AI and model behind each role. For example, give the `planner` the strongest model, the `implementer` a faster one that uses less of your limits, and the `reviewer` a model from another provider.
 
-To change this later, type `/team`, pick a member, then **Model** or **Role**. `/model` only changes the model for solo chat, not for team members.
+To change this later, type `/team`, pick a member, then **Model** or **Role**. `/model` changes the Master's model, not the members'.
 
 On macOS or in tmux, Kynro opens a monitor window for each member. You can allow this if the system asks.
 
-#### Step 2: enter the goal
+#### Step 2: tell the Master what you need
 
-The prompt now asks for your goal. Paste this as **one piece of text** and press `Enter`:
+With a team, you simply talk to the **Master**; no command is needed. The Master writes no code. It:
+
+- answers when you ask a question;
+- passes work to the `planner`, whose tasks then go to the members by role;
+- asks you one question first when the request is too vague.
+
+No task runs until you approve the plan. To skip the team and have the Master do something itself, use `/solo <request>`.
+
+Paste this as **one piece of text** and press `Enter`:
 
 ```text
-Build a calculator with JavaScript ES modules, using only Node built-ins. Split it into three tasks: (1) add.mjs exports add(a,b), with tests in add.test.mjs; (2) multiply.mjs exports multiply(a,b), with tests in multiply.test.mjs; (3) calculator.mjs exports calculate(op,a,b), where op is "add" or "multiply", imports the functions from ./add.mjs and ./multiply.mjs, and throws an Error for any other op, with tests in calculator.test.mjs. Tasks 1 and 2 are independent and go to different members; task 3 depends on 1 and 2. The claimedPaths of each task must include its own source and test files. Each task title must state the file names, function signature and behavior.
+Build a calculator with JavaScript ES modules, using only Node built-ins. Split it into three tasks: (1) add.mjs exports add(a,b), with tests in add.test.mjs; (2) multiply.mjs exports multiply(a,b), with tests in multiply.test.mjs; (3) calculator.mjs exports calculate(op,a,b), where op is "add" or "multiply", imports the functions from ./add.mjs and ./multiply.mjs, and throws an Error for any other op, with tests in calculator.test.mjs. Tasks 1 and 2 are independent and go to different members; task 3 depends on 1 and 2. The claimedPaths of each task must include its own source and test files. Each task specification must state the file names, function signature and behavior.
 ```
 
 #### Step 3: check and run the plan
 
-When the lead AI has split the work, you can choose:
+After the Master replies, the `planner` first reads your project (committed files and work the team has applied) and then writes the plan, which can take a few minutes. You can then choose:
 
 | Option | What it does |
 | --- | --- |
 | **Run the plan** | Runs every task that can start now |
-| **View full details** | Shows each task in full, with its owner and files |
-| **Change the plan** | You say what to change and the lead plans again |
+| **View the plan** | Shows the full plan: approach, interfaces and the specification of every task |
+| **Change the plan** | You say what to change and the `planner` revises it |
 | **Reassign a task** | Changes the owner |
 | **Discard the plan** | Rejects the plan |
 | **Not now** | Decide later |
 
-Read the task titles in **View full details** first. If they look right, choose **Run the plan**.
+Read **View the plan** carefully first, scrolling with the mouse wheel or `PgUp`. If it looks right, choose **Run the plan**. The `implementer` follows the plan, so a better plan gives a better result.
 
 #### Step 4: review and apply
 
@@ -396,14 +414,34 @@ Congratulations, you have finished your first AI team project!
 The menus run these commands, and you can type them yourself:
 
 ```text
-/dev codex:lead agy:backend
-/plan --auto <goal>
+/dev codex:planner codex:implementer agy:reviewer
+/plan --auto <goal>        skips the Master and goes straight to the planner
+/plan --show
 /tasks
 /run --ready
 /review add agy#1
 ```
 
-The format is `/dev <AI>:<role>`, or `/dev <AI>/<model>:<role>` to name a model. The roles are `lead`, `planner`, `frontend`, `backend`, `reviewer`, `qa` and `general`. The team must include the current Master, and a reviewer cannot be the author. Add `--no-terminal` after `/dev` to skip the monitor windows. With `--no-alt-screen` there are no menus; Kynro prints `Next:` and the next command instead.
+The format is `/dev <AI>:<role>`, or `/dev <AI>/<model>:<role>` to name a model. The main roles are `planner`, `designer`, `implementer` and `reviewer`. `frontend`, `backend` and `qa` are specialized implementers; `lead` and `general` can implement and review. Without a `planner` the Master plans. A reviewer cannot be the author. Add `--no-terminal` after `/dev` to skip the monitor windows. With `--no-alt-screen` there are no menus; Kynro prints `Next:` and the next command instead.
+
+#### Advanced: create your own roles
+
+Type `/role`, choose **Create a role**, and pick how it works:
+
+| Mode | Good for |
+| --- | --- |
+| `implement` | Receiving tasks and writing files, such as documentation or animation |
+| `review` | Checking results, such as security or accessibility |
+| `plan` | Reading the project and writing the plan |
+| `flexible` | Both implementing and reviewing |
+
+Then type a name and what the role does:
+
+```text
+security: Look for injection, leaked secrets and unsafe input
+```
+
+Use it through **Custom team** in `/dev`, which adds one role at a time, or give it to an existing member with `/team`. The member receives your description, and the Master and `planner` assign work by it. Roles are saved in the project for next time.
 
 ### 7.4 Talk to the team
 
@@ -454,13 +492,12 @@ Use this formula: **goal + files + behavior + limits + how to check it**
 
 ### Team mode needs more detail
 
-Team members **cannot see your whole project**. The planner receives only your goal and the member list. Each worker receives only its task title, its own files and recent messages. So include in your goal:
+The `planner` reads the committed files of your project, but an `implementer` **cannot see the whole project**. It receives only the plan, the specification of its task, its own files and recent messages. A clearer goal gives a more accurate plan, so include:
 
 - Exact file paths.
 - Function names, parameters and return values.
 - Which tasks can run together and which must wait.
 - A separate test file for each task.
-- A request that the planner put these details in the task titles.
 
 Don't know the project well? Ask in solo mode first:
 
@@ -472,7 +509,7 @@ Then write a goal I can use with /plan --auto, including files, function signatu
 ### A template to copy
 
 ```text
-/plan --auto Goal: <one sentence>. Use only Node built-ins. Task A: in <file>, implement <signature and behavior>, with tests in <test file>. Task B: in <file>, implement <signature and behavior>, with tests in <test file>. A and B are independent and go to different members. Task C: in <file>, combine A and B, with tests in <test file>; it depends on A and B. Each task title must include the full file names, interface and behavior, and claimedPaths must include the source and test files.
+/plan --auto Goal: <one sentence>. Use only Node built-ins. Task A: in <file>, implement <signature and behavior>, with tests in <test file>. Task B: in <file>, implement <signature and behavior>, with tests in <test file>. A and B are independent and go to different members. Task C: in <file>, combine A and B, with tests in <test file>; it depends on A and B. Each task specification must include the full file names, interface and behavior, and claimedPaths must include the source and test files.
 ```
 
 ---
@@ -486,7 +523,7 @@ In each example, form the team and plan first, then follow `/tasks` → `/run --
 
 ```text
 /dev codex:lead agy:frontend
-/plan --auto Build sign-in validation logic using only Node built-ins. Task one: validate.mjs exports validateLogin({email,password}), returning an array of error codes, EMAIL_INVALID and PASSWORD_SHORT (under 8 characters), with tests in validate.test.mjs. Task two: messages.mjs exports toMessage(code), turning those two codes into friendly English messages and returning "Unknown error" for any other code, with tests in messages.test.mjs. The tasks are independent and go to different members. Titles must contain the full specification.
+/plan --auto Build sign-in validation logic using only Node built-ins. Task one: validate.mjs exports validateLogin({email,password}), returning an array of error codes, EMAIL_INVALID and PASSWORD_SHORT (under 8 characters), with tests in validate.test.mjs. Task two: messages.mjs exports toMessage(code), turning those two codes into friendly English messages and returning "Unknown error" for any other code, with tests in messages.test.mjs. The tasks are independent and go to different members.
 ```
 
 ### Example B: add tests to existing code
@@ -611,9 +648,9 @@ By default, leaving pauses the work. To keep it running after you close the wind
 | `[AUTH_REQUIRED]` | Run `codex login` or `agy login`, then `kynro doctor` |
 | Signed in, but it can't edit files | Run `kynro doctor`. `highRiskDisabled=true` means your CLI version is unverified; check the supported range it shows |
 | Claude shows `[SKIP]` in a team | Expected. It cannot join teams yet; use `codex` and `agy` |
-| `Include the current Master in /dev...` | The team lacks the current Master. If that is Codex, run `/dev codex:lead agy:backend` |
+| `... does not implement tasks` | A `planner` or `reviewer` takes no tasks. Choose an `implementer`, or change the role with `/team` |
 | `Git repository has no commits yet` | Run `git add .` and `git commit -m "Initial commit"`, then `/dev` again |
-| `Invalid Master task proposal` or a JSON error | The AI replied in the wrong format. Run it again, or make the goal simpler and clearer |
+| `The planner's answer cannot be used...` or `requested JSON format` | The AI replied in the wrong format. Run it again, or make the goal simpler and clearer |
 | `Existing user change: ...` | A target file has unsaved changes. Commit first |
 | `Tests failed` | Read the error, tell the author with `/chat`, then `/run <taskId>` |
 | Tests pass normally but fail in team mode | They may use `node_modules`, the network, file writes or child processes. See the [requirements](#team) |
@@ -651,11 +688,15 @@ See [Troubleshooting](troubleshooting.md) for more.
 | `/help`, `/status`, `/doctor`, `/usage` | Help, status, diagnostics, limits |
 | `/connect [provider]` | Sign-in steps |
 | `/model` | Choose the Master and model from a menu (or `/model provider/model`) |
-| `/dev` | Choose a team from a menu (or `/dev codex:lead agy:backend`) |
+| `/dev` | Choose a team from a menu (or `/dev codex:planner codex:implementer agy:reviewer`) |
 | `/agents` | List members |
 | `/team` | Change a member's model or role from a menu (or `/team model <member> <model>`, `/team role <member> <role>`) |
-| `/plan --auto <goal>` | Let the AI split the work |
+| Plain text | With a team, the Master answers or assigns it; without one, the Master does it itself |
+| `/solo <request>` | Have the Master do it itself even with a team |
+| `/role` | Create, change or remove your own roles |
+| `/plan --auto <goal>` | Write a plan without going through the Master |
 | `/plan <task>` | Create a single task |
+| `/plan --show` | Show the full plan |
 | `/plan --discard` | Drop every task that is not verified |
 | `/tasks` | Show tasks and open the next-step menu |
 | `/assign <task> <member>` | Change the owner |

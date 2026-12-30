@@ -1,6 +1,9 @@
+import { AGENT_ROLES, implementers, parseRole, ROLE_MODES } from "@kynro/protocol";
 import type {
   AgentRole,
   ProviderId,
+  RoleInfo,
+  RoleMode,
   TaskNode,
   TeamMember,
 } from "@kynro/protocol";
@@ -39,6 +42,13 @@ export interface PlanValidationResult {
   waves: string[][];
   mode: "single" | "parallel" | "serial";
   reason?: string;
+}
+
+const MAX_ROLE_INSTRUCTIONS = 4000;
+
+function unknownRole(role: string, custom: readonly RoleInfo[]): string {
+  const names = [...AGENT_ROLES, ...custom].map((r) => r.role).join(", ");
+  return `Unknown role '${role}'. Use ${names}, or create it with /role.`;
 }
 
 export class TeamPlanner {
@@ -98,6 +108,7 @@ export class TeamPlanner {
       : { ok: false, reason: "Workspace manager not configured." };
     const shouldProvision = Boolean(opts.provisionWorktrees !== false && this.workspace && parallelCheck.ok);
 
+    const customRoles = this.store.listCustomRoles();
     const providerCounts = new Map<string, number>();
     const members: TeamMember[] = [];
     const skipped: Array<{ provider: ProviderId; reason: string }> = [];
@@ -127,6 +138,11 @@ export class TeamPlanner {
         continue;
       }
 
+      const role = spec.role ? parseRole(spec.role, customRoles) : members.length === 0 ? "lead" : "general";
+      if (!role) {
+        skipped.push({ provider: spec.provider, reason: unknownRole(spec.role!, customRoles) });
+        continue;
+      }
       const modelProblem = spec.model ? await modelProblems.get(`${spec.provider}/${spec.model}`) : null;
       if (modelProblem) {
         skipped.push({ provider: spec.provider, reason: modelProblem });
@@ -146,7 +162,7 @@ export class TeamPlanner {
         instanceId,
         provider: spec.provider,
         model: spec.model ?? null,
-        role: spec.role ?? (members.length === 0 ? "lead" : "general"),
+        role,
         priority: spec.priority ?? i + 1,
         status: "ready",
         worktreePath,
@@ -206,7 +222,39 @@ export class TeamPlanner {
     return updated;
   }
 
-  updateMemberRole(instanceId: string, role: AgentRole): TeamMember {
+  listRoles(): RoleInfo[] {
+    return [...AGENT_ROLES, ...this.store.listCustomRoles()];
+  }
+
+  /** Creates a role or replaces one the user created. Members that have it follow the change at once. */
+  saveRole(rawName: string, mode: string, instructions: string): RoleInfo {
+    const name = rawName.trim().toLowerCase();
+    if (!/^\p{L}[\p{L}\p{N}_-]{0,23}$/u.test(name)) {
+      throw new Error("A role name starts with a letter and has up to 24 letters, digits, - or _.");
+    }
+    if (parseRole(name) || name === "master" || name === "user") throw new Error(`'${name}' is a built-in name. Choose another one.`);
+    const known = ROLE_MODES.find((m) => m.mode === mode);
+    if (!known) throw new Error(`Unknown mode '${mode}'. Use ${ROLE_MODES.map((m) => m.mode).join(", ")}.`);
+    const text = instructions.trim();
+    if (!text) throw new Error("Describe what the role does.");
+    if (text.length > MAX_ROLE_INSTRUCTIONS) throw new Error(`Keep the instructions under ${MAX_ROLE_INSTRUCTIONS} characters.`);
+    this.store.saveCustomRole(name, known.mode as RoleMode, text);
+    return this.store.listCustomRoles().find((r) => r.role === name)!;
+  }
+
+  removeRole(rawName: string): string {
+    const name = rawName.trim().toLowerCase();
+    if (!this.store.listCustomRoles().some((r) => r.role === name)) throw new Error(`You have not created a role '${name}'.`);
+    const users = this.listMembers().filter((m) => m.role === name).map((m) => m.instanceId);
+    if (users.length > 0) throw new Error(`${users.join(", ")} still has this role. Change it with /team first.`);
+    this.store.deleteCustomRole(name);
+    return name;
+  }
+
+  updateMemberRole(instanceId: string, rawRole: string): TeamMember {
+    const customRoles = this.store.listCustomRoles();
+    const role = parseRole(rawRole, customRoles);
+    if (!role) throw new Error(unknownRole(rawRole, customRoles));
     const members = this.store.listTeamMembers(this.sessionId);
     const target = members.find((m) => m.instanceId === instanceId);
     if (!target) throw new Error(`Team member '${instanceId}' not found.`);
@@ -216,7 +264,7 @@ export class TeamPlanner {
       instanceId,
       role,
     });
-    return updated;
+    return this.listMembers().find((m) => m.instanceId === instanceId) ?? updated;
   }
 
   /**
@@ -292,6 +340,7 @@ export class TeamPlanner {
 
     // Auto-assign owners respecting explicit ownerInstanceId > roleHint > round-robin available member
     const members = this.store.listTeamMembers(this.sessionId).filter((m) => m.status !== "unavailable");
+    const able = implementers(members);
     const assignedProposals = proposals.map((p, idx) => {
       if (p.ownerInstanceId) {
         const found = members.find((m) => m.instanceId === p.ownerInstanceId);
@@ -301,8 +350,8 @@ export class TeamPlanner {
         return p;
       }
       if (members.length === 0) return p;
-      const byRole = p.roleHint ? members.find((m) => m.role === p.roleHint) : undefined;
-      const owner = byRole ?? members[idx % members.length]!;
+      const byRole = p.roleHint ? able.find((m) => m.role === p.roleHint) : undefined;
+      const owner = byRole ?? able[idx % able.length]!;
       return { ...p, ownerInstanceId: owner.instanceId };
     });
 
@@ -381,6 +430,10 @@ export class TeamPlanner {
     const members = this.store.listTeamMembers(this.sessionId);
     if (!members.some((m) => m.instanceId === instanceId)) {
       throw new Error(`Team member '${instanceId}' not found.`);
+    }
+    if (!implementers(members).some((m) => m.instanceId === instanceId)) {
+      const { role } = members.find((m) => m.instanceId === instanceId)!;
+      throw new Error(`${instanceId} is a ${role} and does not implement tasks. Choose an implementer, or change its role with /team.`);
     }
     const tasks = this.store.listTasks(this.sessionId);
     const task = tasks.find((t) => t.id === taskId);

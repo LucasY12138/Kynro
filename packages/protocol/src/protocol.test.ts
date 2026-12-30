@@ -83,6 +83,10 @@ test("parseDevArgs supports spaced colons, planner role, and --no-terminal", () 
     { provider: "claude", role: "backend", priority: 2 },
   ]);
 
+  assert.deepEqual(
+    parseDevArgs(["codex:plan", "codex:implement", "agy:Review"]).specs.map((s) => s.role),
+    ["planner", "implementer", "reviewer"],
+  );
   assert.deepEqual(parseDevArgs(["Codex/GPT-x.1:lead", "agy/gemini-y"]).specs, [
     { provider: "codex", role: "lead", model: "GPT-x.1", priority: 1 },
     { provider: "agy", model: "gemini-y", priority: 2 },

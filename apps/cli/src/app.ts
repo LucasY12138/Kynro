@@ -9,7 +9,8 @@ import {
   parseCliInput,
   parseDevArgs,
   parseProviderModelTarget,
-  type AgentRole,
+  type MasterReply,
+  type RoleInfo,
   type ModelInfo,
   type ProviderId,
   type SessionEvent,
@@ -20,6 +21,7 @@ import {
   type TurnSummary,
   type UsageReading,
   type WorkerMethod,
+  ROLE_MODES,
 } from "@kynro/protocol";
 import { SessionStore, type TurnRecord } from "@kynro/store";
 import {
@@ -42,6 +44,7 @@ import {
   renderApprovalCard,
   renderDoctor,
   renderHeader,
+  planMarkdown,
   renderHelp,
   renderPrompt,
   renderReceipts,
@@ -58,6 +61,7 @@ import { canUseAltScreen } from "./tui/screen.js";
 import { COMMANDS } from "./tui/command-menu.js";
 import { FullscreenApp } from "./tui/fullscreen.js";
 import { nextStep } from "./tui/team-guide.js";
+import { renderMarkdown } from "./tui/markdown.js";
 import { sanitizeDeep, style, supportsColor } from "./tui/theme.js";
 
 /** Commands that run agents wait for the agent or a cancel, not for a client-side deadline. */
@@ -79,6 +83,15 @@ export interface KynroCliOptions {
   noAltScreen?: boolean;
   autoLaunchTerminals?: boolean;
   write?: (text: string) => void;
+}
+
+export interface CommandResult {
+  output: string;
+  shouldExit?: boolean;
+  summary?: TurnSummary;
+  /** Goal the Master passed on for planning. */
+  goal?: string;
+  failed?: boolean;
 }
 
 export class KynroCli {
@@ -104,6 +117,8 @@ export class KynroCli {
   private latestSnapshot: SessionSnapshot | null = null;
   private lastSeq = 0;
   private turns: TurnRecord[] = [];
+  /** Receives what the Master says before it plans. Otherwise it becomes part of the command output. */
+  onMasterReply: ((text: string) => void) | null = null;
   private readonly modelLists = new Map<string, { at: number; result: Promise<ModelInfo[]> }>();
   private probes: { at: number; result: Promise<ProbeResult[]> } | null = null;
   private eventListener: ((event: SessionEvent) => void) | null = null;
@@ -197,6 +212,10 @@ export class KynroCli {
     return result;
   }
 
+  async roles(): Promise<RoleInfo[]> {
+    return this.client ? this.rpc<RoleInfo[]>(this.client, "roles.list") : [];
+  }
+
   async tasks(): Promise<TaskNode[]> {
     return this.client ? this.rpc<TaskNode[]>(this.client, "tasks.list") : [];
   }
@@ -206,10 +225,54 @@ export class KynroCli {
     return this.rpc<TaskDetail>(this.client, "task.show", { taskId });
   }
 
+  /** Hands a request to the Master, and plans the work when it delegates. */
+  private async instruct(client: WorkerClient, message: string, columns: number): Promise<CommandResult> {
+    this.liveView.startCommand("The Master is reading your request…");
+    let reply: MasterReply;
+    try {
+      reply = await this.rpc<MasterReply>(client, "team.instruct", { message }, NO_TIMEOUT);
+    } finally {
+      this.liveView.finishCommand();
+    }
+    const said = this.styled ? renderMarkdown(reply.message, columns).join("\n") : `[master] ${reply.message}`;
+    if (!reply.goal) return { output: said };
+    const { goal } = reply;
+    // Shown now, because planning can take minutes.
+    this.onMasterReply?.(said);
+    const plan = await this.createPlan(client, { goal }, columns).catch((error: Error) => ({ output: `[ERR] ${error.message}` }));
+    return {
+      output: this.onMasterReply ? plan.output : `${said}\n${plan.output}`,
+      goal,
+      failed: plan.output.startsWith("[ERR]"),
+    };
+  }
+
+  private async createPlan(
+    client: WorkerClient,
+    params: { goal: string } | { tasks: unknown[] },
+    columns: number,
+  ): Promise<CommandResult> {
+    if ("goal" in params) this.liveView.startCommand(`Planning: ${params.goal.replace(/\s+/g, " ")}`);
+    let res: PlanValidationResult;
+    try {
+      res = await this.rpc<PlanValidationResult>(client, "plan.create", params, NO_TIMEOUT);
+    } finally {
+      this.liveView.finishCommand();
+    }
+    if (!res.ok) return { output: `[ERR] Plan rejected: ${res.reason ?? "invalid DAG"}` };
+    return {
+      output: [
+        `[OK] Plan validated (mode=${res.mode}, waves=${res.waves.map((w) => `[${w.join(",")}]`).join(" -> ")})`,
+        renderTasks(res.tasks, { styled: this.styled, columns }),
+      ].join("\n"),
+    };
+  }
+
   /** Next step after a team command, for terminals without the full-screen menus. */
   private async nextStepLine(input: string): Promise<string | null> {
-    if (!/^\/(dev|plan|tasks|run|review|assign)\b/.test(input)) return null;
     const team = (await this.refreshSnapshot())?.team ?? [];
+    const forTeam = input.startsWith("/") ? /^\/(dev|plan|tasks|run|review|assign)\b/.test(input) : team.length > 0;
+    if (!forTeam) return null;
     const step = nextStep(team, await this.tasks());
     return step?.command ? `Next: ${step.command}` : null;
   }
@@ -383,7 +446,7 @@ export class KynroCli {
   async executeInput(
     rawInput: string,
     columns = this.columns,
-  ): Promise<{ output: string; shouldExit?: boolean; summary?: TurnSummary }> {
+  ): Promise<CommandResult> {
     const parsed = parseCliInput(rawInput);
     const renderOpts = { styled: this.styled, columns };
     if (parsed.kind === "help") return { output: renderHelp(renderOpts) };
@@ -602,13 +665,41 @@ export class KynroCli {
               columns,
             }),
             "Update model with: /team model <instanceId> <model|default>",
-            "Update role with: /team role <instanceId> <lead|planner|frontend|backend|reviewer|qa|general>",
+            "Update role with: /team role <instanceId> <role> (see /role)",
+          ].join("\n"),
+        };
+      }
+
+      case "role": {
+        const [sub, name, mode] = parsed.args;
+        if (sub === "add") {
+          const instructions = parsed.args.slice(3).join(" ");
+          if (!name || !mode || !instructions) {
+            return { output: `[ERR] Usage: /role add <name> <${ROLE_MODES.map((m) => m.mode).join("|")}> <what the role does>` };
+          }
+          const saved = await this.rpc<RoleInfo>(client, "role.save", { name, mode, instructions });
+          return { output: `[OK] Saved role ${saved.role} (${saved.mode}). Use it in /dev or give it to a member with /team.` };
+        }
+        if (sub === "remove" && name) {
+          return { output: `[OK] Removed role ${await this.rpc<string>(client, "role.remove", { name })}` };
+        }
+        const roles = await this.roles();
+        return {
+          output: [
+            ...roles.map((r) => `${r.role} | mode=${r.mode}${r.custom ? " | yours" : ""} | ${r.summary}`),
+            "Create one with: /role add <name> <mode> <what the role does>",
           ].join("\n"),
         };
       }
 
       case "plan": {
         const template = parsed.args[0] ?? "login";
+        if (template === "--show") {
+          const [overview, planned] = await Promise.all([this.rpc<string>(client, "plan.show"), this.tasks()]);
+          if (planned.length === 0) return { output: "There is no plan yet. Create one with /plan --auto <goal>." };
+          const markdown = planMarkdown(overview, planned);
+          return { output: this.styled ? renderMarkdown(markdown, columns).join("\n") : markdown };
+        }
         if (template === "--discard") {
           const dropped = await this.rpc<string[]>(client, "plan.discard");
           return {
@@ -658,25 +749,7 @@ export class KynroCli {
               ];
         const goal = parsed.args.slice(1).join(" ");
         if (template === "--auto" && !goal) return { output: "[ERR] Usage: /plan --auto <goal>" };
-        if (template === "--auto") this.liveView.startCommand(`Planning task DAG for: ${goal}`);
-        let res: PlanValidationResult;
-        try {
-          res = await this.rpc<PlanValidationResult>(client, "plan.create",
-            template === "--auto" ? { goal } : { tasks },
-            NO_TIMEOUT,
-          );
-        } finally {
-          this.liveView.finishCommand();
-        }
-        if (!res.ok) {
-          return { output: `[ERR] Plan rejected: ${res.reason ?? "invalid DAG"}` };
-        }
-        return {
-          output: [
-            `[OK] Plan validated (mode=${res.mode}, waves=${res.waves.map((w) => `[${w.join(",")}]`).join(" -> ")})`,
-            renderTasks(res.tasks, { ...renderOpts, columns }),
-          ].join("\n"),
-        };
+        return this.createPlan(client, template === "--auto" ? { goal } : { tasks }, columns);
       }
 
       case "assign": {
@@ -892,8 +965,12 @@ export class KynroCli {
         return { output: `[ERR] Unrecognized setting: /settings ${parsed.args.join(" ")}` };
       }
 
-      case "prompt": {
-        if (!parsed.text) return { output: "" };
+      case "prompt":
+      case "solo": {
+        if (!parsed.text) return { output: parsed.kind === "solo" ? "[ERR] Usage: /solo <message>" : "" };
+        if (parsed.kind === "prompt" && (this.latestSnapshot?.team.length ?? 0) > 0) {
+          return this.instruct(client, parsed.text, columns);
+        }
         this.liveView.startCommand("Thinking…");
         let summary: TurnSummary;
         try {

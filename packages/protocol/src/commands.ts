@@ -1,14 +1,5 @@
+import { parseRole } from "./roles.js";
 import type { AgentRole, ParsedCliCommand, ProviderId } from "./types.js";
-
-const VALID_ROLES = new Set<AgentRole>([
-  "lead",
-  "planner",
-  "frontend",
-  "backend",
-  "reviewer",
-  "qa",
-  "general",
-]);
 
 export interface ParsedDevArgs {
   specs: Array<{ provider: ProviderId; role?: AgentRole; model?: string; priority: number }>;
@@ -59,7 +50,7 @@ export function parseDevArgs(args: readonly string[]): ParsedDevArgs {
       const rawRole = token.slice(colonIdx + 1).trim().toLowerCase();
       if (!provider) continue;
       const role = rawRole
-        ? ((VALID_ROLES.has(rawRole as AgentRole) ? rawRole : rawRole) as AgentRole)
+        ? (parseRole(rawRole) ?? (rawRole as AgentRole)) // The planner reports unknown roles.
         : undefined;
       specs.push({
         provider,
@@ -98,6 +89,10 @@ export function parseCliInput(rawInput: string): ParsedCliCommand {
       return { kind: "agents" };
     case "/team":
       return { kind: "team", args: rest };
+    case "/role":
+      return { kind: "role", args: rest };
+    case "/solo":
+      return { kind: "solo", text: trimmed.slice(cmd.length).trim() };
     case "/plan":
       return { kind: "plan", args: rest };
     case "/assign":
