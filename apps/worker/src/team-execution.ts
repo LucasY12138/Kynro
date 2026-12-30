@@ -1,18 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, realpathSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, realpathSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { AgentAdapter, AdapterRegistry } from "@kynro/adapters";
 import { randomUUID } from "node:crypto";
-import { implementers, memberDuties, memberMode, type MasterReply, type SessionEventType, type TaskDetail } from "@kynro/protocol";
+import { implementers, memberDuties, memberMode, type MasterReply, type SessionEventType, type TaskDetail, type TaskNode } from "@kynro/protocol";
 import { PolicyEngine } from "@kynro/policy";
 import type { SessionStore } from "@kynro/store";
-import { redactText } from "@kynro/store";
+import { containsCredential, redactCredentials } from "@kynro/store";
 import type { CommsAndReviewEngine, PlanValidationResult, TeamPlanner, ProposedTask } from "@kynro/core";
 import { parseAgentJson } from "./agent-json.js";
+import { runTests, testCommand, testCommandFor } from "./test-runner.js";
 import {
-  runGit,
   sha256,
   type WorkspaceManager,
   type WorkspaceBaseline,
@@ -22,8 +21,10 @@ import {
 /** Reading a project or writing whole files can take minutes. The user can interrupt at any time. */
 const MEMBER_TIMEOUT_MS = 10 * 60_000;
 const MAX_SPEC_CHARS = 20_000;
+/** How much of a failed test run its author is shown. The end says what failed. */
+const MAX_FEEDBACK_CHARS = 8000;
 
-const PLAN_INSTRUCTIONS = [
+const planInstructions = (tests: string) => [
   "You are in plan mode. Read the files in the current directory to understand the project before planning.",
   "Do not create, edit or delete files, and do not run commands that change anything.",
   "Other agents will implement the plan. They cannot see the project: each one receives only the plan, its own task and the current contents of the files in claimedPaths. Write everything they need to know into the plan.",
@@ -35,7 +36,7 @@ const PLAN_INSTRUCTIONS = [
   "ownerInstanceId: the one of members whose duties fit the task best. dependsOn: task ids. claimedPaths: every file the task creates or changes, tests included, relative to the project root.",
   "A task also receives the finished files of the tasks it depends on. When there is a designer and the goal has a user interface, start with a design task that writes files such as docs/design.md, and make the tasks that build it depend on that task.",
   "Tasks that can run at the same time must not share files. Prefer independent tasks, and as few as the goal needs.",
-  "After each task the whole suite runs with `node --test`, without node_modules, network access or writing files. It must pass before later tasks exist, so give each task its own tests.",
+  `After each task the whole suite runs with \`${tests}\`, without network access${tests === "npm test" ? "" : " or writing files"}. Packages in node_modules can be used. The suite must pass before later tasks exist, so give each task its own tests.`,
   "When previousPlan is present, revise it as the goal asks.",
 ].join("\n");
 
@@ -80,6 +81,8 @@ export class TeamExecution {
   private readonly scope = new AsyncLocalStorage<AbortSignal>();
 
   private readonly conversation: Array<{ user: string; master: string }> = [];
+  /** Why the last attempt at a task ended before it had a result to test. */
+  private readonly errors = new Map<string, string>();
 
   constructor(
     private readonly sessionId: string,
@@ -341,7 +344,7 @@ export class TeamExecution {
     const response = await this.withProjectCopy((copy) =>
       this.ask(
         planner?.instanceId ?? MASTER,
-        `${PLAN_INSTRUCTIONS}\n${JSON.stringify(input)}`,
+        `${planInstructions(testCommand(this.workspace.projectRoot).label)}\n${JSON.stringify(input)}`,
         { phase: "planning", detail: goal },
         copy,
       ),
@@ -383,25 +386,14 @@ export class TeamExecution {
   }
 
   /**
-   * Runs `work` with a disposable copy of the project, or none outside Git. The copy holds the last commit
-   * and verified changes; it leaves out other files, such as .env. Stray edits are lost with it.
+   * Runs `work` with a disposable copy of the project, or none outside Git. The copy holds the current files;
+   * it leaves out ignored files and credentials, such as .env. Stray edits are lost with it.
    */
   private async withProjectCopy<T>(work: (copy?: string) => Promise<T>): Promise<T> {
     if (!this.workspace.canRunParallelWorktrees().ok) return work();
     const id = `copy-${randomUUID().slice(0, 6)}`;
     const { path: copy } = this.workspace.createWorktree(id);
     try {
-      for (const task of this.planner.listTasks()) {
-        if (task.status !== "verified") continue;
-        for (const { path } of this.changesOf(task.evidence?.diffArtifactId)) {
-          const source = join(this.workspace.projectRoot, path);
-          const target = join(copy, path);
-          rmSync(target, { force: true });
-          if (!existsSync(source) || !lstatSync(source).isFile()) continue;
-          mkdirSync(dirname(target), { recursive: true });
-          cpSync(source, target);
-        }
-      }
       return await work(copy);
     } finally {
       this.workspace.removeWorktree(id);
@@ -416,6 +408,21 @@ export class TeamExecution {
   /** What the planner wrote about a task. Tasks the user typed have no specification. */
   private specOf(task: { description?: string }): { specification?: string; plan?: string } {
     return task.description ? { specification: task.description, plan: this.currentPlan() } : {};
+  }
+
+  /** What came of the last attempt at a task, so that its author can correct it instead of starting again. */
+  private previousAttempt(task: TaskNode): Record<string, unknown> | undefined {
+    const error = this.errors.get(task.id);
+    const { evidence } = task;
+    if (!evidence) return error ? { error } : undefined;
+    const review = this.store.listReviews(this.sessionId, task.id).findLast((r) => r.diffHash === evidence.diffHash);
+    return {
+      files: this.changesOf(evidence.diffArtifactId).map(({ path, content }) => ({ path, content })),
+      ...(!evidence.testsPassed && evidence.testOutputArtifactId
+        ? { failedTests: this.store.readArtifact(this.sessionId, evidence.testOutputArtifactId).slice(-MAX_FEEDBACK_CHARS) }
+        : {}),
+      ...(review ? { review: review.comments } : {}),
+    };
   }
 
   /** Overview the planner wrote for the current tasks, as Markdown. */
@@ -470,22 +477,6 @@ export class TeamExecution {
     return { diff: diff.unifiedDiff + created.join(""), reviews };
   }
 
-  private verifiedDiffs(): CollectedDiff[] {
-    const diffs: CollectedDiff[] = [];
-    for (const task of this.planner.listTasks()) {
-      if (task.status !== "verified" || !task.evidence?.diffArtifactId) continue;
-      const raw = this.store.readArtifact(this.sessionId, task.evidence.diffArtifactId);
-      const previous: Candidate = JSON.parse(raw);
-      if (previous.diff?.diffHash !== task.evidence.diffHash) throw new Error("Prior evidence mismatch");
-      const current = this.workspace.captureBaseline(previous.diff.changes.map((change) => change.path));
-      if (previous.diff.changes.some((change) => current.fileHashes[change.path] !== change.newHash)) {
-        throw new Error(`Verified task ${task.id} changed. Revalidate its changes first.`);
-      }
-      if (current.headCommit === previous.diff.baseCommit) diffs.push(previous.diff);
-    }
-    return diffs;
-  }
-
   async run(taskId: string, paths: string[]) {
     const snap = this.snapshot();
     const task = this.planner.listTasks().find((t) => t.id === taskId);
@@ -502,20 +493,23 @@ export class TeamExecution {
     if (tasks.some((t) => t.status === "running" && t.ownerInstanceId === author)) {
       throw new Error("Member already running another task");
     }
+    // The member's copy may date from when the team was formed.
+    this.workspace.removeWorktree(author);
     const wt = this.workspace.createWorktree(author);
     const lease = this.workspace.reserve(author, targets, snap.masterEpoch);
-    if (!lease.ok) throw new Error("Invalid or conflicting file lease");
+    if (!lease.ok) {
+      throw new Error(`Cannot reserve the files: ${lease.conflicts.map((c) => `${c.path} (${c.holder})`).join(", ")}`);
+    }
+    const previousAttempt = this.previousAttempt(task);
     this.store.updateTask(taskId, { status: "running", evidence: null }, this.sessionId);
     try {
       const baseline = this.workspace.captureBaseline(lease.reserved);
       const files = lease.reserved.map((path) => {
         const file = join(wt.path, path);
-        const status = runGit(snap.projectRoot, ["status", "--porcelain", "--", path]);
-        if (!status.ok || status.stdout) throw new Error(`Existing user change: ${path}`);
         if (existsSync(file) && realpathSync(file) !== file) throw new Error("Symlink target refused");
         const content = existsSync(file) ? readFileSync(file, "utf8") : null;
         if ((content === null ? null : sha256(content)) !== baseline.fileHashes[path]) {
-          throw new Error(`Workspace differs from HEAD: ${path}`);
+          throw new Error(`Kynro cannot work on ${path}: it is ignored by Git, too large, or was changed just now`);
         }
         return { path, content };
       });
@@ -539,8 +533,8 @@ export class TeamExecution {
       const reply = await this.ask(
         author,
         [
-          'Implement the task. When a specification and plan are given, follow them exactly and do not add anything they leave out. Return only JSON with complete changed text files: {"files":[{"path":"...","content":"..."}]}',
-          JSON.stringify({ task: task.title, ...this.specOf(task), files, dependencies, messages }),
+          'Implement the task. When a specification and plan are given, follow them exactly and do not add anything they leave out. When previousAttempt is given, correct it: fix the tests, review comments or error it shows, and keep the rest. Return only JSON with complete changed text files: {"files":[{"path":"...","content":"..."}]}',
+          JSON.stringify({ task: task.title, ...this.specOf(task), files, dependencies, messages, ...(previousAttempt ? { previousAttempt } : {}) }),
         ].join("\n"),
         { phase: "implementing", taskId, detail: task.title },
       );
@@ -549,6 +543,7 @@ export class TeamExecution {
       for (const edit of result.files) {
         if (!lease.reserved.includes(edit?.path) || typeof edit.content !== "string")
           throw new Error("Invalid proposed edit");
+        if (containsCredential(edit.content)) throw new Error(`${edit.path} contains a credential`);
         const written = this.workspace.writeInWorktree(author, edit.path, edit.content);
         if (!written.ok) throw new Error(written.reason);
       }
@@ -558,9 +553,6 @@ export class TeamExecution {
       }
       const candidate = { baseline, diff, author, epoch: snap.masterEpoch };
       const artifact = JSON.stringify(candidate);
-      if (artifact !== redactText(artifact, 64000)) {
-        throw new Error("Candidate requires redaction or exceeds the artifact size limit");
-      }
       const test = await this.verify(candidate);
       const latest = this.planner.listTasks().find((t) => t.id === taskId);
       if (
@@ -577,12 +569,14 @@ export class TeamExecution {
         diffHash: diff.diffHash,
         testOutput: test.verifyOutput ?? "",
         testsPassed: test.ok,
-        testCommands: ["node --test"],
+        testCommands: [test.command],
       });
+      this.errors.delete(taskId);
       if (!evidence.ok) return { ok: false, output: evidence.reason + "\n" + (test.verifyOutput ?? "") };
       return { ok: true, output: `Tests passed for ${taskId}. Run /review ${taskId} <reviewerId>.` };
     } catch (error) {
       this.store.updateTask(taskId, { status: "failed" }, this.sessionId);
+      this.errors.set(taskId, (error as Error).message);
       throw error;
     } finally {
       this.workspace.releaseLeases(author);
@@ -593,8 +587,7 @@ export class TeamExecution {
   private async verify(candidate: Candidate) {
     const { diff, epoch, baseline } = candidate;
     const snap = this.snapshot();
-    if (snap.masterEpoch !== epoch || baseline.headCommit !== diff.baseCommit)
-      throw new Error("Stale candidate");
+    if (snap.masterEpoch !== epoch) throw new Error("Stale candidate");
     const current = this.workspace.captureBaseline(diff.changes.map((c) => c.path));
     if (
       current.headCommit !== baseline.headCommit ||
@@ -603,36 +596,25 @@ export class TeamExecution {
     ) {
       throw new Error("Workspace changed since task started");
     }
-    // Accepted edits are unstaged in the user checkout and absent from a fresh HEAD worktree.
-    const previous = this.verifiedDiffs();
-    return this.workspace.stageCandidate([...previous, diff], async (cwd) => {
-      const args = [
-        "--permission",
-        "--allow-fs-read=" + cwd,
-        "--test",
-        "--test-isolation=none",
-        "--test-reporter=tap",
-      ];
-      return new Promise<{ ok: boolean; output: string }>((resolve) => {
-        execFile(
-          process.execPath,
-          args,
-          {
-            cwd,
-            encoding: "utf8",
-            env: { PATH: process.env.PATH },
-            timeout: 60000,
-            signal: AbortSignal.any([this.abort.signal, ...(this.scope.getStore() ? [this.scope.getStore()!] : [])]),
-          },
-          (error, stdout, stderr) => {
-            const output = redactText(stdout + stderr + (error?.message ?? ""));
-            const untested = /^# tests 0$/m.test(stdout) && diff.changes.every((c) => DESIGN_FILE.test(c.path));
-            const passed = untested || /^# pass [1-9]/m.test(stdout);
-            resolve({ ok: !error && passed, output });
-          },
-        );
+    const { projectRoot } = this.workspace;
+    let command = testCommand(projectRoot).label;
+    // The copy starts from the current files, so it already holds accepted work.
+    const result = await this.workspace.stageCandidate([diff], async (cwd) => {
+      const tests = testCommandFor(projectRoot, cwd);
+      command = tests.label;
+      if (!tests.nodeArgs) {
+        const allowed = new PolicyEngine(snap).authorize({
+          actorId: candidate.author, masterEpoch: epoch, kind: "command_run", command: "npm", args: ["test"], cwd,
+        });
+        if (allowed.decision !== "allow") return { ok: false, output: allowed.reason };
+      }
+      const operation = this.scope.getStore();
+      const { ok, output, ranTests } = await runTests(tests, {
+        cwd, projectRoot, signal: AbortSignal.any([this.abort.signal, ...(operation ? [operation] : [])]),
       });
+      return { ok: ok && (ranTests || diff.changes.every((c) => DESIGN_FILE.test(c.path))), output };
     });
+    return { ...result, command };
   }
 
   async review(taskId: string, reviewer: string) {
@@ -737,7 +719,7 @@ function readTasks(raw: unknown, owners: readonly string[]): ProposedTask[] {
       id,
       title: title.trim(),
       ...(typeof description === "string" && description.trim()
-        ? { description: redactText(description.trim(), MAX_SPEC_CHARS) }
+        ? { description: redactCredentials(description.trim(), MAX_SPEC_CHARS) }
         : {}),
       ownerInstanceId: owner,
       dependsOn,

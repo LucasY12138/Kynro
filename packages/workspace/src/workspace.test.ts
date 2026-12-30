@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initFixtureGitRepo, runGit, WorkspaceManager } from "./index.js";
@@ -121,4 +121,43 @@ test("Phase 3.3: clean apply preserves HEAD and staged index; conflicts pause ba
   const cachedAfter = runGit(dir, ["diff", "--cached"]);
   assert.equal(headAfter.ok && headBefore.ok && headAfter.stdout, headBefore.stdout);
   assert.equal(cachedAfter.ok && cachedBefore.ok && cachedAfter.stdout, cachedBefore.stdout);
+});
+
+test("worktrees start from the current files, and leave HEAD, the staging area and branches alone", (t) => {
+  const dir = setupGitProject(t);
+  const ws = new WorkspaceManager(dir);
+  t.after(() => ws.cleanupAll());
+  const state = () => [
+    runGit(dir, ["rev-parse", "HEAD"]), runGit(dir, ["diff", "--cached"]), runGit(dir, ["status", "--porcelain"]),
+    runGit(dir, ["for-each-ref"]), runGit(dir, ["stash", "list"]),
+  ];
+  const head = (runGit(dir, ["rev-parse", "HEAD"]) as { stdout: string }).stdout.trim();
+  assert.equal(ws.snapshotCommit(), head, "without changes, HEAD itself is used");
+
+  writeFileSync(join(dir, ".gitignore"), "build.log\n.kynro/\n");
+  writeFileSync(join(dir, "frontend.ts"), "edited\n");
+  writeFileSync(join(dir, "staged.ts"), "staged\n");
+  assert.ok(runGit(dir, ["add", "staged.ts"]).ok);
+  rmSync(join(dir, "backend.ts"));
+  writeFileSync(join(dir, "新檔案 one.ts"), "new\n");
+  writeFileSync(join(dir, "build.log"), "ignored");
+  writeFileSync(join(dir, ".env"), "SECRET=1");
+  writeFileSync(join(dir, "data.bin"), "x".repeat(2 * 1024 * 1024));
+  symlinkSync("/etc/hostname", join(dir, "link"));
+  const before = state();
+
+  const { path } = ws.createWorktree("a");
+  const read = (name: string) => readFileSync(join(path, name), "utf8");
+  assert.deepEqual([read("frontend.ts"), read("staged.ts"), read("新檔案 one.ts")], ["edited\n", "staged\n", "new\n"]);
+  for (const name of ["backend.ts", "build.log", ".env", "data.bin", "link"]) assert.equal(existsSync(join(path, name)), false, name);
+  assert.deepEqual(state(), before);
+
+  // Only what the agent changes counts as its work, and the user's uncommitted version can be found again.
+  assert.ok(ws.writeInWorktree("a", "frontend.ts", "by the agent\n").ok);
+  const diff = ws.collect("a");
+  assert.deepEqual(diff.changes.map((c) => c.path), ["frontend.ts"]);
+  assert.match(diff.unifiedDiff, /-edited\n\+by the agent/);
+  const applied = ws.apply(diff.changes, ws.captureBaseline(["frontend.ts"]));
+  assert.ok(applied.ok);
+  assert.equal(applied.journal.entries[0]!.previousContent, "edited\n");
 });

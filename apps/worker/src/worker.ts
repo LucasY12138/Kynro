@@ -208,6 +208,8 @@ export class SessionWorker {
     socket.on("error", () => {});
 
     const rl = createInterface({ input: socket });
+    // readline repeats the socket's errors. Unhandled, a client that vanishes would end the worker.
+    rl.on("error", () => {});
     rl.on("line", (line) => {
       if (this.stopped) return;
       const pending = this.handleLine(socket, line);

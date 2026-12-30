@@ -534,16 +534,6 @@ export class FullscreenApp {
     }
   }
 
-  private async rework(taskId: string): Promise<void> {
-    const owner = this.tasks.find((t) => t.id === taskId)?.ownerInstanceId;
-    const { reviews } = await this.cli.taskDetail(taskId);
-    const comments = oneLine(reviews.at(-1)?.comments ?? "");
-    await this.submit([
-      ...(owner && comments ? [`/chat ${owner} Reviewer feedback on task ${taskId}: ${comments}`] : []),
-      `/run ${taskId}`,
-    ]);
-  }
-
   /** Carries out a menu choice. `back` is the path of menus that led to it. */
   private async perform(action: GuideAction, back: GuidePicker[] = []): Promise<void> {
     switch (action.type) {
@@ -558,8 +548,6 @@ export class FullscreenApp {
       case "diff":
         await this.showDiffs(action.taskIds);
         return this.guide();
-      case "rework":
-        return this.rework(action.taskId);
       case "team":
         return this.openTeam();
       case "memberModels": {

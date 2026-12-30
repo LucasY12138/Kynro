@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionStore, StoreReadOnlyError, MIGRATIONS } from "./index.js";
+import { containsCredential, MIGRATIONS, redactCredentials, SessionStore, StoreReadOnlyError } from "./index.js";
 
 function tempDir(t: test.TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), "kynro-store-"));
@@ -190,4 +190,15 @@ test("session picker titles use the first redacted team request and skip unrelat
   const title = store.firstPrompt(sessionId)!;
   assert.match(title, /^設計登入頁/);
   assert.doesNotMatch(title, /supersecretvalue/);
+});
+
+test("ordinary login code is not mistaken for a credential", () => {
+  for (const code of ["const token = createToken(user);", "createUser({ password: hashPassword(input) })", "auth: getSession(request)"]) {
+    assert.equal(containsCredential(code), false, code);
+    assert.equal(redactCredentials(code), code);
+  }
+  for (const secret of ["sk-proj-1234567890abcdef", "ghp_abcdefghijklmnopqrstuvwxyz", "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"]) {
+    assert.equal(containsCredential(`const key = "${secret}";`), true, secret);
+    assert.ok(!redactCredentials(`const key = "${secret}";`).includes(secret));
+  }
 });

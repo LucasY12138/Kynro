@@ -34,7 +34,7 @@ import {
   type UsageReading,
 } from "@kynro/protocol";
 import { MIGRATIONS, type Migration } from "./migrations.js";
-import { redactText, redactValue } from "./redaction.js";
+import { containsCredential, redactCredentials, redactText, redactValue } from "./redaction.js";
 
 export interface StoreOptions {
   dbPath: string;
@@ -102,6 +102,8 @@ export class StoreReadOnlyError extends Error {
     this.name = "StoreReadOnlyError";
   }
 }
+
+const MAX_DIFF_CHARS = 1_000_000;
 
 export class SessionStore {
   readonly dbPath: string;
@@ -1528,7 +1530,17 @@ export class SessionStore {
   }): { id: string; filePath: string; sha256: string } {
     this.assertWritable();
     const id = `art_${randomUUID().slice(0, 8)}`;
-    const safeContent = redactText(params.content, 64000);
+    // A diff is applied later, so it is stored exactly or not at all.
+    if (params.kind === "diff") {
+      if (params.content.length > MAX_DIFF_CHARS) {
+        throw new Error(`The change is too large to store (${params.content.length} of ${MAX_DIFF_CHARS} characters)`);
+      }
+      if (containsCredential(params.content)) throw new Error("The change contains a credential");
+    }
+    const safeContent =
+      params.kind === "diff" ? params.content
+      : params.kind === "plan" ? redactCredentials(params.content, 64000)
+      : redactText(params.content, 64000);
     const digest = createHash("sha256").update(safeContent).digest("hex");
     mkdirSync(params.artifactsDir, { recursive: true, mode: 0o700 });
     const filePath = join(params.artifactsDir, `${id}.${params.kind}.txt`);
@@ -1611,7 +1623,7 @@ export class SessionStore {
     this.assertWritable();
     this.db
       .prepare("UPDATE reviews SET verdict = ?, comments = ?, completed_at = ? WHERE id = ?")
-      .run(verdict, redactText(comments, 2000), new Date().toISOString(), reviewId);
+      .run(verdict, redactCredentials(comments, 4000), new Date().toISOString(), reviewId);
   }
 
   listReviews(sessionId: string, taskId?: string): ReviewRecord[] {

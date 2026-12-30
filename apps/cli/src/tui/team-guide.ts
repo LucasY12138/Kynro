@@ -11,8 +11,6 @@ export type GuideAction =
   | { type: "ask"; title: string; placeholder: string; initial?: string; commands: (text: string) => string[] }
   | { type: "pick"; picker: PickerSpec<GuideAction> }
   | { type: "diff"; taskIds: string[] }
-  /** Send the latest review comments to the author and run the task again. */
-  | { type: "rework"; taskId: string }
   | { type: "team" }
   /** Ask for the agent and model of `members[index]`, then of the next one, then start the team. */
   | { type: "memberModels"; members: readonly MemberSpec[]; index: number; providers: readonly string[] }
@@ -272,7 +270,7 @@ export function nextStep(
                 {
                   label: "Let the author fix it",
                   description: `Send the comments to ${task.ownerInstanceId} and run again`,
-                  value: { type: "rework", taskId: task.id } as const,
+                  value: { type: "commands", commands: [`/run ${task.id}`] } as const,
                 },
                 { label: "Add my own feedback", description: "Instead of the reviewer's", value: feedbackAsk(task) },
               ]

@@ -44,6 +44,7 @@ export class WorkerClient {
         sock.on("error", () => sock.destroy());
         this.socket = sock;
         const rl = createInterface({ input: sock });
+        rl.on("error", () => {});
         rl.on("line", (line) => this.handleLine(line));
         sock.on("close", () => {
           for (const entry of this.pending.values()) {

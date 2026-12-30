@@ -44,6 +44,8 @@ export interface ApplyJournalEntry {
   expectedBaseHash: string | null;
   targetHash: string | null;
   content: string | null;
+  /** What the file held before it was written, in case the user wants uncommitted work back. */
+  previousContent?: string | null;
   status: "pending" | "applied" | "conflict" | "skipped_already_applied";
 }
 
@@ -65,6 +67,16 @@ export interface ApplyResult {
   reason?: string;
 }
 
+/** Untracked files above this size are most likely data or build output, which agents cannot use. */
+const MAX_UNTRACKED_BYTES = 1024 * 1024;
+/** Author of the unreferenced commits that hold a snapshot. They never reach a branch. */
+const SNAPSHOT_IDENTITY = {
+  GIT_AUTHOR_NAME: "Kynro",
+  GIT_AUTHOR_EMAIL: "kynro@localhost",
+  GIT_COMMITTER_NAME: "Kynro",
+  GIT_COMMITTER_EMAIL: "kynro@localhost",
+};
+
 export function sha256(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
 }
@@ -78,12 +90,18 @@ function gitEnv(cwd: string): Record<string, string> {
   };
 }
 
-export function runGit(cwd: string, args: string[]): { ok: true; stdout: string } | { ok: false; stderr: string } {
+export function runGit(
+  cwd: string,
+  args: string[],
+  opts: { env?: Record<string, string>; input?: string } = {},
+): { ok: true; stdout: string } | { ok: false; stderr: string } {
   const res = spawnSync("git", args, {
     cwd,
-    env: gitEnv(cwd),
+    env: { ...gitEnv(cwd), ...opts.env },
     encoding: "utf8",
     timeout: 30000,
+    maxBuffer: 64 * 1024 * 1024,
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
   });
   if (res.status === 0) {
     return { ok: true, stdout: res.stdout };
@@ -230,7 +248,49 @@ export class WorkspaceManager {
   }
 
   /**
-   * Creates an isolated Git worktree for `agentId` rooted at current HEAD (detached),
+   * A commit of the project as it is now: HEAD plus every uncommitted change. Nothing refers to the commit,
+   * and it is built in a temporary index, so the user's HEAD, branches and staging area stay as they are.
+   * Ignored files, credentials, symlinks and large untracked files are left out.
+   */
+  snapshotCommit(): string {
+    const git = (args: string[], opts?: Parameters<typeof runGit>[2]) => {
+      const res = runGit(this.projectRoot, args, opts);
+      if (!res.ok) throw new Error(`Cannot read the current files: ${res.stderr}`);
+      return res.stdout;
+    };
+    const head = git(["rev-parse", "HEAD"]).trim();
+    const list = (args: string[]) => git(args).split("\0").filter(Boolean);
+    const usable = (path: string, untracked: boolean) => {
+      if (path.startsWith(".kynro/")) return false;
+      const abs = join(this.projectRoot, path);
+      if (isPrivateCredentialPath(abs, path)) return false;
+      const stat = lstatSync(abs, { throwIfNoEntry: false });
+      if (!stat) return !untracked; // Deleted by the user.
+      return stat.isFile() && !(untracked && stat.size > MAX_UNTRACKED_BYTES);
+    };
+    const changed = [
+      ...list(["diff", "--name-only", "--relative", "--no-renames", "-z", "HEAD"]).filter((p) => usable(p, false)),
+      ...list(["ls-files", "--others", "--exclude-standard", "-z"]).filter((p) => usable(p, true)),
+    ];
+    if (changed.length === 0) return head;
+
+    mkdirSync(this.worktreesDir, { recursive: true, mode: 0o700 });
+    const index = join(this.worktreesDir, `index-${randomUUID().slice(0, 8)}`);
+    const env = { GIT_INDEX_FILE: index, ...SNAPSHOT_IDENTITY };
+    try {
+      git(["read-tree", head], { env });
+      git(["update-index", "--add", "--remove", "-z", "--stdin"], { env, input: `${changed.join("\0")}\0` });
+      const tree = git(["write-tree"], { env }).trim();
+      if (tree === git(["rev-parse", `${head}^{tree}`]).trim()) return head;
+      return git(["commit-tree", tree, "-p", head, "-m", "Kynro snapshot"], { env }).trim();
+    } finally {
+      rmSync(index, { force: true });
+      rmSync(`${index}.lock`, { force: true });
+    }
+  }
+
+  /**
+   * Creates an isolated, detached Git worktree for `agentId` that starts from the current files,
    * never modifying the user's working tree, HEAD, or staging index.
    */
   createWorktree(agentId: string): { path: string; baseCommit: string } {
@@ -243,9 +303,7 @@ export class WorkspaceManager {
       return existing;
     }
 
-    const headRes = runGit(this.projectRoot, ["rev-parse", "HEAD"]);
-    if (!headRes.ok) throw new Error(`Cannot resolve HEAD: ${headRes.stderr}`);
-    const baseCommit = headRes.stdout.trim();
+    const baseCommit = this.snapshotCommit();
 
     mkdirSync(this.worktreesDir, { recursive: true, mode: 0o700 });
     const safeId = agentId.replace(/[^A-Za-z0-9._-]/g, "_");
@@ -516,6 +574,7 @@ export class WorkspaceManager {
         journal.conflictPaths.push(entry.path);
         continue;
       }
+      entry.previousContent = currentHash === null ? null : readFileSync(check.abs, "utf8");
       validated.push({ entry, abs: check.abs });
     }
 

@@ -253,9 +253,9 @@ test("nextStep follows a plan from running to review, fixes and completion", () 
   assert.deepEqual(reviewCommands(reported, team), ["/review a agy#1", "/review b agy#1", "/review c codex#1"]);
   assert.deepEqual(first([reported[0]!], [team[0]!]), { type: "team" }, "nobody may review their own work");
 
-  assert.equal(commands(first([task("a", "in_review", "codex#1", { reviewRound: 1 })])), "rework");
+  assert.deepEqual(commands(first([task("a", "in_review", "codex#1", { reviewRound: 1 })])), ["/run a"]);
   const usedUp = nextStep(team, [task("a", "in_review", "codex#1", { reviewRound: 2 })])!;
-  assert.ok(!usedUp.picker!.options.some((o) => o.value.type === "rework"), "a third review would be refused");
+  assert.ok(!usedUp.picker!.options.some((o) => o.label === "Let the author fix it"), "a third review would be refused");
   assert.match(nextStep(team, [task("a", "verified", "codex#1")])!.picker!.title, /verified and applied/);
 });
 
