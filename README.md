@@ -7,6 +7,8 @@
 
 **Universal Multi-Agent CLI** — describe an engineering goal in one terminal and let a switchable native **Master Agent** coordinate multiple native coding CLIs (**OpenAI Codex**, **Antigravity**, and **Claude Code** *[experimental]*) with isolated Git worktrees, verifiable cross-review, policy-enforced safety boundaries, and crash-safe local state.
 
+![A Kynro team at work: the designer and the implementer run in parallel after the planner has finished](docs/images/team-parallel.png)
+
 **New to Kynro?** Follow the step-by-step beginner's tutorial: [English](docs/TUTORIAL.md) | [繁體中文](docs/TUTORIAL.zh-TW.md)
 
 ---
@@ -21,6 +23,32 @@ Most multi-agent wrappers either rely on fragile terminal scraping or require se
 - **Standard Mode Safety by Default** — Workspace reads/edits and approved test commands run smoothly; dependency installs, `git commit`, `git push`, and destructive commands require explicit, single-use bound approvals; private credentials (`.env`, `~/.ssh`, `~/.codex`, `.git/`) and symlink escapes are denied.
 - **Isolated Parallel Writes & Safe Apply** — Multi-agent teams (`/dev`) edit in detached Git worktrees with central file leases. Combined diffs are verified in a staging worktree and applied via a crash-safe file-by-file journal—leaving `HEAD`, your Git staging index, and any concurrent user edits untouched.
 - **Optional Opt-In Background Mode** — Runs in foreground mode by default (disconnecting pauses work). Explicitly opt in with `/background <minutes> --confirm` to keep approved tasks running after closing your terminal, then reconnect with `/resume`.
+
+---
+
+## See It in Action
+
+Four models from two providers build a countdown page together. These are screens of the real CLI; the agents' replies and the usage figures are scripted for the demo.
+
+**1. Pick an agent and model for every role.** Type `/dev`, choose a team, then give each role the model that suits it.
+
+![Choosing the agent and model for the designer](docs/images/choose-models.png)
+
+**2. Your team is ready.** Here GPT plans and implements, Gemini designs, and Claude (through Antigravity) reviews.
+
+![A team of four members, each with its own role and model](docs/images/team-members.png)
+
+**3. Tell the Master what you need.** It says who does what, the planner writes the plan, and nothing runs until you approve it.
+
+![The Master assigns the work and the plan waits for approval](docs/images/master-plan.png)
+
+**4. Members work in parallel, in separate copies** (the picture at the top). Your files stay unchanged until another member has reviewed the tested result.
+
+![Two tasks passed their tests and wait for review](docs/images/review.png)
+
+**5. Approved work is applied to your files.** Committing stays up to you.
+
+![All three tasks verified and applied](docs/images/done.png)
 
 ---
 

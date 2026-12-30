@@ -176,6 +176,11 @@ export function wrapVisible(text: string, width: number): string[] {
   return out;
 }
 
+/** Width of a column that fits every value, however long a custom role name is. */
+export function columnWidth(values: Iterable<string>): number {
+  return Math.max(0, ...[...values].map(visibleWidth));
+}
+
 export function padVisibleEnd(text: string, targetWidth: number): string {
   const w = visibleWidth(text);
   if (w >= targetWidth) return text;

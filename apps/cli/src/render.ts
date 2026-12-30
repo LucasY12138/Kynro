@@ -12,7 +12,7 @@ import {
   divider,
   drawBox,
   formatDuration,
-  padVisibleEnd,
+  columnWidth, padVisibleEnd,
   providerColor,
   style,
 } from "./tui/theme.js";
@@ -171,6 +171,8 @@ export function renderTeam(
 
   if (opts?.styled) {
     const liveMap = new Map((opts.liveStates ?? []).map((s) => [s.instanceId, s]));
+    const roleWidth = columnWidth(members.map((m) => m.role)) + 2;
+    const modelWidth = columnWidth(members.map((m) => m.model ?? "default model"));
     const rows = members.map((m) => {
       const live = liveMap.get(m.instanceId);
       const effStatus = live?.status ?? (m.status === "busy" ? "working" : m.status === "ready" ? "ready" : "failed");
@@ -183,7 +185,7 @@ export function renderTeam(
               ? style.error("✗")
               : style.accent("○");
       const id = padVisibleEnd(providerColor(m.provider)(style.bold(m.instanceId)), 11);
-      const role = padVisibleEnd(style.brand(`[${m.role}]`), 12);
+      const role = padVisibleEnd(style.brand(`[${m.role}]`), roleWidth);
       const statusLabel =
         effStatus === "working"
           ? style.warn(`working${live?.detail ? ` · ${live.detail}` : ""}`)
@@ -193,7 +195,7 @@ export function renderTeam(
               ? style.error(`failed${live?.error ? ` · ${live.error}` : ""}`)
               : style.muted("ready");
       const wt = m.worktreePath ? style.subtle(`  wt:${m.worktreePath.split("/").slice(-1)[0]}`) : "";
-      return `${icon} ${id} ${role} ${style.muted(m.model ?? "default model")}  ${statusLabel}${wt}`;
+      return `${icon} ${id} ${role} ${padVisibleEnd(style.muted(m.model ?? "default model"), modelWidth)}  ${statusLabel}${wt}`;
     });
     return drawBox(style.brand(style.bold("Active Dev Team")), rows, {
       columns: widthOf(opts),

@@ -3,7 +3,7 @@ import {
   drawBox,
   formatDuration,
   oneLine,
-  padVisibleEnd,
+  columnWidth, padVisibleEnd,
   sanitizeTerminalText,
   providerColor,
   SPINNER_FRAMES,
@@ -337,6 +337,7 @@ export class LiveView {
 
     if (this.agents.size > 0 && (this.isActive || [...this.agents.values()].some((a) => a.status === "done" || a.status === "failed"))) {
       const agentLines: string[] = [];
+      const roleWidth = columnWidth([...this.agents.values()].map((a) => a.role)) + 2;
       let workingCount = 0;
       let doneCount = 0;
       for (const a of this.agents.values()) {
@@ -351,7 +352,7 @@ export class LiveView {
                 ? style.error("✗")
                 : style.subtle("○");
         const name = padVisibleEnd(providerColor(a.provider)(style.bold(a.instanceId)), 11);
-        const role = padVisibleEnd(style.muted(`[${a.role}]`), 12);
+        const role = padVisibleEnd(style.muted(`[${a.role}]`), roleWidth);
         let statusText: string;
         if (a.status === "working") {
           const el = a.startedAt ? formatDuration(Date.now() - a.startedAt) : "0s";
