@@ -1,0 +1,21 @@
+{
+  "at": "2026-12-30T03:53:54.293Z",
+  "runs": [
+    {
+      "lead": "codex",
+      "peer": "agy",
+      "review": false,
+      "blocked": true
+    },
+    {
+      "lead": "agy",
+      "peer": "codex",
+      "question": true,
+      "answer": true,
+      "review": true,
+      "blocked": false
+    }
+  ],
+  "passed": false,
+  "codexToolListed": true
+}

@@ -1,0 +1,14 @@
+{
+  "initMs": {
+    "agy": 143,
+    "codex": 274,
+    "claude": 702
+  },
+  "ready": 702,
+  "stopMs": {
+    "agy": 4,
+    "codex": 17,
+    "claude": 1263
+  },
+  "groupsGone": true
+}

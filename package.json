@@ -1,0 +1,20 @@
+{
+  "name": "kynro-phase0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.12"
+  },
+  "scripts": {
+    "test": "node --test phase0/*.test.ts",
+    "probe": "node phase0/probe.ts",
+    "bench": "node phase0/bench.ts",
+    "typecheck": "tsc",
+    "terminal": "python3 phase0/terminal.py"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.3"
+  }
+}

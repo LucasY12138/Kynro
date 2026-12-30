@@ -1,0 +1,27 @@
+{
+  "date": "2026-12-30T03:49:34.231Z",
+  "os": "darwin",
+  "arch": "arm64",
+  "node": "v26.13.0",
+  "codex": {
+    "version": "0.180.0",
+    "initialize": true,
+    "chatGPTLogin": true,
+    "usageReadable": true
+  },
+  "claude": {
+    "version": "2.1.358",
+    "subscriptionLogin": true,
+    "initialize": true,
+    "modelList": true
+  },
+  "agy": {
+    "version": "1.6.5",
+    "googleLogin": true,
+    "usageReadable": true,
+    "initialize": true,
+    "loadAdvertised": true,
+    "newSession": true,
+    "loadConfirmed": true
+  }
+}
