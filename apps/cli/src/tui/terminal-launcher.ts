@@ -98,12 +98,15 @@ export function buildWatchShellCommand(params: {
 export class TerminalLauncher {
   private readonly launched = new Set<string>();
   private readonly opts: TerminalLauncherOptions;
+  /** The lowest monitor in tmux, which the next one goes below. */
+  private lastPane: string | null = null;
 
   constructor(opts: TerminalLauncherOptions) {
     this.opts = opts;
   }
 
-  launchForMember(member: TeamMember): TerminalLaunchResult {
+  /** `remaining` counts this member and those still to be launched, so that their monitors share the space evenly. */
+  launchForMember(member: TeamMember, remaining = 1): TerminalLaunchResult {
     if (this.opts.enabled === false) {
       return { instanceId: member.instanceId, launched: false, backend: "off", reason: "disabled" };
     }
@@ -138,19 +141,24 @@ export class TerminalLauncher {
 
     try {
       if (backend === "tmux") {
-        const child = spawn(
+        const open = (...where: string[]) => execFileSync(
           "tmux",
           [
-            "split-window",
-            "-h",
-            "-d",
-            "-c",
-            member.worktreePath ?? this.opts.projectRoot,
+            "split-window", ...where, "-d", "-P", "-F", "#{pane_id}",
+            "-c", member.worktreePath ?? this.opts.projectRoot,
             `printf '\\033]2;%s\\033\\\\' ${shellQuote(title)}; ${watchCmd}`,
           ],
-          { detached: true, stdio: "ignore" },
-        );
-        child.unref();
+          { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] },
+        ).trim();
+        // Monitors stack in a column beside Kynro. Splitting Kynro's own pane each time would leave it no room.
+        const beside = () => open("-h", "-l", "45%");
+        if (this.lastPane) {
+          try {
+            this.lastPane = open("-v", "-l", `${Math.floor((100 * remaining) / (remaining + 1))}%`, "-t", this.lastPane);
+          } catch {
+            this.lastPane = beside(); // The user closed that monitor.
+          }
+        } else this.lastPane = beside();
         this.launched.add(member.instanceId);
         return { instanceId: member.instanceId, launched: true, backend };
       }

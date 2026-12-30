@@ -7,7 +7,9 @@
 
 **Universal Multi-Agent CLI** — describe an engineering goal in one terminal and let a switchable native **Master Agent** coordinate multiple native coding CLIs (**OpenAI Codex**, **Antigravity**, and **Claude Code** *[experimental]*) with isolated Git worktrees, verifiable cross-review, policy-enforced safety boundaries, and crash-safe local state.
 
-![A Kynro team at work: the designer and the implementer run in parallel after the planner has finished](docs/images/team-parallel.png)
+![Kynro on the left and a live monitor for each of the four members on the right: the planner is done, the designer and the implementer are working, the reviewer is ready](docs/images/team-monitors.png)
+
+*One team, one monitor per member: `kynro --monitors` inside tmux. Without it, everything appears in a single window. The agents' replies are scripted for the picture.*
 
 **New to Kynro?** Follow the step-by-step beginner's tutorial: [English](docs/TUTORIAL.md) | [繁體中文](docs/TUTORIAL.zh-TW.md)
 
@@ -43,7 +45,9 @@ Four models from two providers build a countdown page together. These are screen
 
 ![The Master asks where the page gets its date from, with a recommended answer](docs/images/questions.png)
 
-**4. The team does the rest.** Members work in parallel, in separate copies (the picture at the top). Your files change only after the tests have passed and somebody else has reviewed the result.
+**4. The team does the rest.** Members work in parallel, in separate copies. Your files change only after the tests have passed and somebody else has reviewed the result.
+
+![A Kynro team at work: the designer and the implementer run in parallel after the planner has finished](docs/images/team-parallel.png)
 
 ![The reviewer checks a task that passed its tests](docs/images/review.png)
 

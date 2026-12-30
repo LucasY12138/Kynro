@@ -695,8 +695,8 @@ export class KynroCli {
 
         const launchedNotes: string[] = [];
         if (this.terminalLauncher && this.autoLaunchTerminals && !noTerminal) {
-          for (const member of res.members) {
-            const launch = this.terminalLauncher.launchForMember(member);
+          for (const [i, member] of res.members.entries()) {
+            const launch = this.terminalLauncher.launchForMember(member, res.members.length - i);
             if (launch.launched) {
               launchedNotes.push(
                 this.styled
