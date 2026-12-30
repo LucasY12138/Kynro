@@ -1,4 +1,74 @@
-import type { ParsedCliCommand } from "./types.js";
+import type { AgentRole, ParsedCliCommand, ProviderId } from "./types.js";
+
+const VALID_ROLES = new Set<AgentRole>([
+  "lead",
+  "planner",
+  "frontend",
+  "backend",
+  "reviewer",
+  "qa",
+  "general",
+]);
+
+export interface ParsedDevArgs {
+  specs: Array<{ provider: ProviderId; role?: AgentRole; priority: number }>;
+  noTerminal: boolean;
+}
+
+/**
+ * Parses `/dev` arguments flexibly, supporting both `codex:planner` and `codex: planner`
+ * (with spaces around `:`), plus optional `--no-terminal` flag.
+ */
+export function parseDevArgs(args: readonly string[]): ParsedDevArgs {
+  let noTerminal = false;
+  const tokens: string[] = [];
+
+  for (const raw of args) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed === "--no-terminal" || trimmed === "--headless") {
+      noTerminal = true;
+      continue;
+    }
+    // Merge trailing colon from previous token (e.g. ["codex:", "planner"] -> "codex:planner")
+    if (tokens.length > 0 && tokens[tokens.length - 1]!.endsWith(":")) {
+      tokens[tokens.length - 1] = `${tokens[tokens.length - 1]}${trimmed}`;
+      continue;
+    }
+    // Merge leading colon onto previous token (e.g. ["codex", ":planner"] or ["codex", ":", "planner"])
+    if (tokens.length > 0 && trimmed.startsWith(":")) {
+      tokens[tokens.length - 1] = `${tokens[tokens.length - 1]}${trimmed}`;
+      continue;
+    }
+    tokens.push(trimmed);
+  }
+
+  const specs: ParsedDevArgs["specs"] = [];
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const token = tokens[idx]!;
+    const colonIdx = token.indexOf(":");
+    if (colonIdx === -1) {
+      specs.push({
+        provider: token.toLowerCase() as ProviderId,
+        priority: idx + 1,
+      });
+    } else {
+      const provider = token.slice(0, colonIdx).trim().toLowerCase() as ProviderId;
+      const rawRole = token.slice(colonIdx + 1).trim().toLowerCase();
+      if (!provider) continue;
+      const role = rawRole
+        ? ((VALID_ROLES.has(rawRole as AgentRole) ? rawRole : rawRole) as AgentRole)
+        : undefined;
+      specs.push({
+        provider,
+        ...(role ? { role } : {}),
+        priority: idx + 1,
+      });
+    }
+  }
+
+  return { specs, noTerminal };
+}
 
 export function parseCliInput(rawInput: string): ParsedCliCommand {
   const trimmed = rawInput.trim();

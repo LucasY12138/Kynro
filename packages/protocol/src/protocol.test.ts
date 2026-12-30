@@ -6,6 +6,7 @@ import {
   workerRequestSchema,
   validateSchema,
   parseCliInput,
+  parseDevArgs,
   parseProviderModelTarget,
 } from "./index.js";
 
@@ -65,4 +66,53 @@ test("parses Phase 1 CLI commands and provider/model targets", () => {
     model: "gpt-5",
   });
   assert.deepEqual(parseProviderModelTarget("agy"), { provider: "agy", model: null });
+});
+
+test("parseDevArgs supports spaced colons, planner role, and --no-terminal", () => {
+  const spaced = parseDevArgs(["codex:", "planner", "agy:", "reviewer"]);
+  assert.equal(spaced.noTerminal, false);
+  assert.deepEqual(spaced.specs, [
+    { provider: "codex", role: "planner", priority: 1 },
+    { provider: "agy", role: "reviewer", priority: 2 },
+  ]);
+
+  const compact = parseDevArgs(["--no-terminal", "codex:planner", "claude", ":", "backend"]);
+  assert.equal(compact.noTerminal, true);
+  assert.deepEqual(compact.specs, [
+    { provider: "codex", role: "planner", priority: 1 },
+    { provider: "claude", role: "backend", priority: 2 },
+  ]);
+});
+
+test("validates live thinking/agent events and read-only observe method", () => {
+  for (const type of ["turn.thinking", "turn.progress", "agent.started", "agent.thinking", "agent.completed", "agent.failed"]) {
+    const res = validateSchema(
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        eventId: "evt_live",
+        sessionId: "S1",
+        seq: 1,
+        masterEpoch: 1,
+        type,
+        actor: "codex#1",
+        timestamp: new Date().toISOString(),
+        payload: { instanceId: "codex#1" },
+      },
+      sessionEventSchema,
+    );
+    assert.equal(res.valid, true, `Expected ${type} to be valid`);
+  }
+
+  const obsReq = validateSchema(
+    {
+      protocolVersion: PROTOCOL_VERSION,
+      id: "req_obs",
+      token: "tok",
+      controllerId: "watch_1",
+      method: "observe",
+      params: { fromSeq: 0 },
+    },
+    workerRequestSchema,
+  );
+  assert.equal(obsReq.valid, true);
 });

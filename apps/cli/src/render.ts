@@ -8,12 +8,76 @@ import type {
   UsageReading,
 } from "@kynro/protocol";
 import type { ProbeResult } from "@kynro/adapters";
+import {
+  divider,
+  drawBox,
+  formatDuration,
+  padVisibleEnd,
+  providerColor,
+  style,
+} from "./tui/theme.js";
+import type { AgentLiveState } from "./tui/live-view.js";
 
-export function renderHeader(snap: SessionSnapshot, columns = 80): string {
+export interface RenderOptions {
+  styled?: boolean;
+}
+
+export function renderPrompt(snap: SessionSnapshot | null, styled = false): string {
+  const provider = snap?.masterProvider ?? "kynro";
+  const teamBadge = snap && snap.team.length > 0 ? ` [${snap.team.length}]` : "";
+  if (!styled) return "kynro> ";
+  const pCol = providerColor(provider);
+  return `${pCol(style.bold(provider))}${style.subtle(teamBadge)} ${style.brand("›")} `;
+}
+
+export function renderWelcomeBanner(snap: SessionSnapshot, columns = 88, opts?: RenderOptions): string {
+  if (!opts?.styled) {
+    return [renderHeader(snap, columns, opts), "Type /help for commands, or enter a coding request."].join("\n");
+  }
+  const master = snap.masterProvider
+    ? `${snap.masterProvider}${snap.masterModel ? `/${snap.masterModel}` : ""}`
+    : "none";
+  const pCol = providerColor(snap.masterProvider ?? "kynro");
+  const modePill =
+    snap.mode === "background" ? style.pill("BACKGROUND", "warn") : style.pill("INTERACTIVE", "brand");
+
+  const lines = [
+    `${style.muted("Session")}   ${style.text(snap.sessionId)}   ${modePill}   ${style.muted(`epoch ${snap.masterEpoch}`)}`,
+    `${style.muted("Master")}    ${pCol(style.bold(master))}   ${style.subtle("│")}   ${style.muted("Budget")} ${style.text(snap.budgetSummary)}`,
+    `${style.muted("Workspace")} ${style.subtle(snap.projectRoot)}`,
+    "",
+    `${style.subtle("Tip:")} ${style.muted("Type a request,")} ${style.accent("/dev codex: planner agy: reviewer")} ${style.muted("to summon a team, or")} ${style.accent("/help")}`,
+  ];
+
+  return drawBox(style.brand(style.bold("◆ KYNRO")), lines, {
+    columns,
+    rightTitle: style.subtle("Multi-Agent CLI"),
+  });
+}
+
+export function renderHeader(snap: SessionSnapshot, columns = 80, opts?: RenderOptions): string {
   const master = snap.masterProvider
     ? `${snap.masterProvider}${snap.masterModel ? `/${snap.masterModel}` : ""}`
     : "none";
   const pendingCount = snap.pendingApprovals.length;
+
+  if (opts?.styled) {
+    const pCol = providerColor(snap.masterProvider ?? "kynro");
+    const statusPill =
+      snap.status === "active"
+        ? style.pill("ACTIVE", "success")
+        : snap.status === "paused"
+          ? style.pill("PAUSED", "warn")
+          : style.pill(snap.status.toUpperCase(), "error");
+    const lines = [
+      `${style.muted("Session:")} ${style.text(snap.sessionId)}   ${style.muted("Master:")} ${pCol(style.bold(master))} ${style.subtle(`(epoch ${snap.masterEpoch})`)}`,
+      `${style.muted("Mode:")} ${style.text(snap.mode)}   ${style.muted("Budget:")} ${style.text(snap.budgetSummary)}   ${style.muted("Approvals:")} ${pendingCount > 0 ? style.warn(String(pendingCount)) : style.subtle("0")}`,
+    ];
+    return drawBox(style.brand(style.bold("Kynro Status")), lines, {
+      columns,
+      rightTitle: statusPill,
+    });
+  }
 
   if (columns < 72) {
     return [
@@ -31,7 +95,36 @@ export function renderHeader(snap: SessionSnapshot, columns = 80): string {
   ].join("\n");
 }
 
-export function renderHelp(): string {
+export function renderHelp(opts?: RenderOptions): string {
+  if (opts?.styled) {
+    const cmd = (c: string, desc: string) => `  ${padVisibleEnd(style.accent(c), 34)} ${style.muted(desc)}`;
+    const sections = [
+      style.bold(style.text("Session & Models")),
+      cmd("/model [provider[/model]]", "Inspect providers or switch active Master"),
+      cmd("/doctor", "Diagnose native CLIs, versions, logins & quotas"),
+      cmd("/connect [provider]", "Show official login instructions"),
+      cmd("/status  /usage  /resume [id]", "View session state, quotas, or resume saved session"),
+      "",
+      style.bold(style.text("Multi-Agent Dev Team")),
+      cmd("/dev [provider: role ...]", "Summon team & auto-open live agent monitor terminals"),
+      cmd("/agents  /team role <id> <role>", "Inspect team members or change role (planner/lead/…)"),
+      cmd("/plan [--auto <goal>|login]", "Create & validate an acyclic parallel task DAG"),
+      cmd("/run --ready | <taskId>", "Execute ready tasks in isolated worktrees"),
+      cmd("/review <taskId> <reviewerId>", "Run independent cross-review & apply verified diff"),
+      cmd("/chat /broadcast /discuss", "Direct message, broadcast, or bounded team discussion"),
+      "",
+      style.bold(style.text("Controls & Safety")),
+      cmd("/approve <id>  /deny <id>", "Approve or deny a pending policy-gated action"),
+      cmd("/background [min] --confirm", "Enable background mode with TTL consent"),
+      cmd("/settings [key val]", "View or update policy settings"),
+      cmd("/stop  /quit", "Cancel active turn or detach from session"),
+    ];
+    return drawBox(style.brand(style.bold("Kynro Commands")), sections, {
+      columns: process.stdout.columns || 88,
+      rightTitle: style.subtle("Tab to autocomplete"),
+    });
+  }
+
   return [
     "Kynro Commands (Single-Agent, Multi-Agent Team, Cross-Review & Background Mode)",
     "",
@@ -41,7 +134,7 @@ export function renderHelp(): string {
     "  /model [provider[/model]]         Show capabilities or switch active Master (preflight checked)",
     "  /dev [provider[:role] ...]        Probe and launch isolated multi-agent team",
     "  /agents                           List active team members, instance IDs, roles, and worktrees",
-    "  /team role <instanceId> <role>    Update team member role (lead/frontend/backend/reviewer/qa)",
+    "  /team role <instanceId> <role>    Update team member role (lead/planner/frontend/backend/reviewer/qa)",
     "  /plan [login|custom...]           Create and validate an acyclic task DAG",
     "  /plan --auto <goal>               Ask the Master to propose a task DAG",
     "  /run --ready                      Run ready tasks in parallel across team members",
@@ -66,8 +159,48 @@ export function renderHelp(): string {
   ].join("\n");
 }
 
-export function renderTeam(members: readonly TeamMember[]): string {
-  if (members.length === 0) return "Team: no active members. Run /dev to start a team.";
+export function renderTeam(
+  members: readonly TeamMember[],
+  opts?: RenderOptions & { liveStates?: readonly AgentLiveState[]; columns?: number },
+): string {
+  if (members.length === 0) {
+    return opts?.styled
+      ? style.muted("No active team members. Run ") + style.accent("/dev codex: planner agy: reviewer") + style.muted(" to start a team.")
+      : "Team: no active members. Run /dev to start a team.";
+  }
+
+  if (opts?.styled) {
+    const liveMap = new Map((opts.liveStates ?? []).map((s) => [s.instanceId, s]));
+    const rows = members.map((m) => {
+      const live = liveMap.get(m.instanceId);
+      const effStatus = live?.status ?? (m.status === "busy" ? "working" : m.status === "ready" ? "ready" : "failed");
+      const icon =
+        effStatus === "working"
+          ? style.warn("●")
+          : effStatus === "done"
+            ? style.success("✓")
+            : effStatus === "failed"
+              ? style.error("✗")
+              : style.accent("○");
+      const id = padVisibleEnd(providerColor(m.provider)(style.bold(m.instanceId)), 11);
+      const role = padVisibleEnd(style.brand(`[${m.role}]`), 12);
+      const statusLabel =
+        effStatus === "working"
+          ? style.warn(`working${live?.detail ? ` · ${live.detail}` : ""}`)
+          : effStatus === "done"
+            ? style.success(`done${live?.durationMs ? ` (${formatDuration(live.durationMs)})` : ""}`)
+            : effStatus === "failed"
+              ? style.error(`failed${live?.error ? ` · ${live.error}` : ""}`)
+              : style.muted("ready");
+      const wt = m.worktreePath ? style.subtle(`  wt:${m.worktreePath.split("/").slice(-1)[0]}`) : "";
+      return `${icon} ${id} ${role} ${statusLabel}${wt}`;
+    });
+    return drawBox(style.brand(style.bold("Active Dev Team")), rows, {
+      columns: opts.columns ?? (process.stdout.columns || 88),
+      rightTitle: style.muted(`${members.length} agent${members.length === 1 ? "" : "s"}`),
+    });
+  }
+
   const lines = ["Active Team Members:"];
   for (const m of members) {
     lines.push(
@@ -77,8 +210,43 @@ export function renderTeam(members: readonly TeamMember[]): string {
   return lines.join("\n");
 }
 
-export function renderTasks(tasks: readonly TaskNode[]): string {
-  if (tasks.length === 0) return "Tasks: none planned. Run /plan to create a task DAG.";
+export function renderTasks(tasks: readonly TaskNode[], opts?: RenderOptions & { columns?: number }): string {
+  if (tasks.length === 0) {
+    return opts?.styled
+      ? style.muted("No tasks planned yet. Run ") + style.accent("/plan --auto <goal>") + style.muted(" or ") + style.accent("/plan login")
+      : "Tasks: none planned. Run /plan to create a task DAG.";
+  }
+
+  if (opts?.styled) {
+    const rows = tasks.map((t) => {
+      const badge =
+        t.status === "verified"
+          ? style.success("✓ VERIFIED")
+          : t.status === "running"
+            ? style.warn("● RUNNING ")
+            : t.status === "reported" || t.status === "in_review"
+              ? style.accent("◔ REVIEW  ")
+              : t.status === "failed"
+                ? style.error("✗ FAILED  ")
+                : style.subtle("○ PENDING ");
+      const owner = t.ownerInstanceId
+        ? providerColor(t.ownerInstanceId.split("#")[0] ?? "")(t.ownerInstanceId)
+        : style.subtle("unassigned");
+      const deps = t.dependsOn.length > 0 ? style.subtle(` deps:[${t.dependsOn.join(",")}]`) : "";
+      const ev = t.evidence
+        ? t.evidence.testsPassed
+          ? style.success(" tests:PASS")
+          : style.error(" tests:FAIL")
+        : "";
+      return `${badge}  ${padVisibleEnd(style.bold(t.id), 14)} ${owner}  ${style.text(t.title)}${deps}${ev}`;
+    });
+    const done = tasks.filter((t) => t.status === "verified").length;
+    return drawBox(style.brand(style.bold("Task Graph")), rows, {
+      columns: opts.columns ?? (process.stdout.columns || 88),
+      rightTitle: style.muted(`${done}/${tasks.length} verified`),
+    });
+  }
+
   const lines = ["Task Graph:"];
   for (const t of tasks) {
     const deps = t.dependsOn.length > 0 ? t.dependsOn.join(",") : "none";
@@ -96,7 +264,38 @@ export function renderReceipts(receipts: readonly MessageReceipt[]): string {
   return receipts.map((r) => `${r.receiver}:${r.status}`).join(", ");
 }
 
-export function renderDoctor(probes: readonly ProbeResult[], columns = 80): string {
+export function renderDoctor(probes: readonly ProbeResult[], columns = 80, opts?: RenderOptions): string {
+  if (opts?.styled) {
+    const rows: string[] = [];
+    for (const p of probes) {
+      const pill = p.available
+        ? p.capabilities.tier === "experimental"
+          ? style.pill("EXPERIMENTAL", "warn")
+          : style.pill("READY", "success")
+        : p.binaryFound
+          ? style.pill("AUTH REQ", "warn")
+          : style.pill("MISSING", "error");
+      const version = p.version ?? "not found";
+      const usageStr = p.usage.source === "unknown" ? style.subtle("Unknown") : style.text(p.usage.summary);
+      rows.push(
+        `${padVisibleEnd(providerColor(p.provider)(style.bold(p.provider)), 9)} ${pill}  ${style.muted(`v${version}`)}  ${style.subtle("│")}  ${style.muted("quota:")} ${usageStr}`,
+      );
+      rows.push(
+        `  ${style.subtle(`login=${p.loginStatus}  lead=${p.capabilities.canLead}  edit=${p.capabilities.canEditFiles}  resume=${p.capabilities.canResumeSession}`)}`,
+      );
+      for (const issue of p.issues) {
+        rows.push(`  ${style.warn("!")} ${style.muted(issue)}`);
+      }
+      if (!p.available) {
+        rows.push(`  ${style.accent("→")} ${style.text(p.connectHint)}`);
+      }
+    }
+    return drawBox(style.brand(style.bold("Provider Diagnostics")), rows, {
+      columns,
+      rightTitle: style.subtle("/doctor"),
+    });
+  }
+
   const lines: string[] = ["Provider Diagnostics (/doctor):"];
   for (const p of probes) {
     const badge = p.available
@@ -135,8 +334,22 @@ export function renderDoctor(probes: readonly ProbeResult[], columns = 80): stri
   return lines.join("\n");
 }
 
-export function renderUsage(readings: readonly UsageReading[]): string {
+export function renderUsage(readings: readonly UsageReading[], opts?: RenderOptions): string {
   if (readings.length === 0) return "Usage: no provider readings recorded yet.";
+  if (opts?.styled) {
+    const rows = readings.map((r) => {
+      const pct =
+        r.remainingPercent === null
+          ? style.subtle("Unknown")
+          : r.remainingPercent > 30
+            ? style.success(`${r.remainingPercent}% remaining`)
+            : style.warn(`${r.remainingPercent}% remaining`);
+      return `${padVisibleEnd(providerColor(r.provider)(style.bold(r.provider)), 10)} ${pct}  ${style.subtle(`(${r.source})`)}`;
+    });
+    return drawBox(style.brand(style.bold("Provider Usage & Quota")), rows, {
+      columns: process.stdout.columns || 88,
+    });
+  }
   const lines = ["Provider Usage & Quota:"];
   for (const r of readings) {
     const pct = r.remainingPercent === null ? "Unknown" : `${r.remainingPercent}% remaining`;
@@ -150,7 +363,23 @@ export function renderUsage(readings: readonly UsageReading[]): string {
   return lines.join("\n");
 }
 
-export function renderApprovalCard(a: ApprovalRecord): string {
+export function renderApprovalCard(a: ApprovalRecord, opts?: RenderOptions): string {
+  if (opts?.styled) {
+    const lines = [
+      `${style.muted("Approval ID:")} ${style.bold(style.warn(a.id))}   ${style.muted("Requester:")} ${style.text(`${a.actorId} (epoch ${a.masterEpoch})`)}`,
+      `${style.muted("Action:")}      ${style.text(`${a.actionKind} → ${[a.command, ...a.args].join(" ")}`)}`,
+      `${style.muted("Directory:")}   ${style.subtle(a.cwd)}`,
+      `${style.muted("Scope:")}       ${style.text(a.scopeSummary)}`,
+      `${style.muted("If denied:")}   ${style.subtle(a.denialConsequence)}`,
+      "",
+      `${style.success(`/approve ${a.id}`)}   ${style.subtle("or")}   ${style.error(`/deny ${a.id} <reason>`)}`,
+    ];
+    return drawBox(style.warn(style.bold("⚠ Approval Required")), lines, {
+      columns: process.stdout.columns || 88,
+      borderTone: style.warn,
+    });
+  }
+
   return [
     `[APPROVAL REQUIRED] ID: ${a.id}`,
     `  Requester:   ${a.actorId} (epoch ${a.masterEpoch})`,
@@ -163,7 +392,58 @@ export function renderApprovalCard(a: ApprovalRecord): string {
   ].join("\n");
 }
 
-export function renderTurnSummary(summary: TurnSummary): string {
+export function renderTurnSummary(summary: TurnSummary, opts?: RenderOptions): string {
+  if (opts?.styled) {
+    const pCol = providerColor(summary.masterProvider);
+    const pill =
+      summary.status === "completed"
+        ? style.pill("DONE", "success")
+        : summary.status === "waiting_approval"
+          ? style.pill("WAITING APPROVAL", "warn")
+          : summary.status === "cancelled"
+            ? style.pill("CANCELLED", "muted")
+            : style.pill("FAILED", "error");
+
+    const lines: string[] = [];
+    if (summary.failoverNotice) {
+      lines.push(`${style.warn("⚡ Failover:")} ${style.text(summary.failoverNotice)}`);
+      lines.push("");
+    }
+    if (summary.responseText) {
+      lines.push(summary.responseText);
+      lines.push("");
+    }
+
+    const meta = [
+      pill,
+      pCol(style.bold(summary.masterProvider)),
+      style.subtle(`epoch ${summary.masterEpoch}`),
+      style.subtle(formatDuration(summary.durationMs)),
+    ].join("  ");
+    lines.push(divider("", process.stdout.columns || 88));
+    lines.push(meta);
+
+    if (summary.appliedChanges.length > 0) {
+      lines.push(`  ${style.success("✎ Applied:")}   ${style.text(summary.appliedChanges.join(", "))}`);
+    }
+    if (summary.unappliedChanges.length > 0) {
+      lines.push(`  ${style.warn("○ Unapplied:")} ${style.muted(summary.unappliedChanges.join(", "))}`);
+    }
+    if (summary.failedActions.length > 0) {
+      lines.push(`  ${style.error("✗ Failed:")}    ${style.error(summary.failedActions.join("; "))}`);
+    }
+    if (summary.pendingApprovals.length > 0) {
+      lines.push(`  ${style.warn("⚠ Pending:")}   ${style.warn(summary.pendingApprovals.join(", "))}`);
+    }
+    if (summary.testsRun.length > 0) {
+      for (const t of summary.testsRun) {
+        const icon = t.passed ? style.success("✓ PASS") : style.error(`✗ FAIL (exit=${t.exitCode})`);
+        lines.push(`  ${icon}  ${style.muted(t.command)}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
   const statusTag =
     summary.status === "completed"
       ? "[DONE]"
@@ -203,8 +483,17 @@ export function renderTurnSummary(summary: TurnSummary): string {
   return lines.join("\n");
 }
 
-export function renderSessionsList(sessions: readonly SessionSnapshot[]): string {
+export function renderSessionsList(sessions: readonly SessionSnapshot[], opts?: RenderOptions): string {
   if (sessions.length === 0) return "No saved sessions found.";
+  if (opts?.styled) {
+    const rows = sessions.map((s) => {
+      const pCol = providerColor(s.masterProvider ?? "kynro");
+      return `${style.accent("•")} ${padVisibleEnd(style.bold(s.sessionId), 15)} ${padVisibleEnd(pCol(s.masterProvider ?? "none"), 9)} ${style.subtle(`epoch ${s.masterEpoch}`)}  ${style.muted(s.status)}  ${style.subtle(s.updatedAt)}`;
+    });
+    return drawBox(style.brand(style.bold("Saved Sessions")), rows, {
+      columns: process.stdout.columns || 88,
+    });
+  }
   const lines = ["Saved Sessions:"];
   for (const s of sessions) {
     lines.push(

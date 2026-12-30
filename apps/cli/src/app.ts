@@ -1,11 +1,13 @@
 import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import {
   parseCliInput,
+  parseDevArgs,
   parseProviderModelTarget,
   type AgentRole,
   type ProviderId,
@@ -38,13 +40,45 @@ import {
   renderDoctor,
   renderHeader,
   renderHelp,
+  renderPrompt,
   renderReceipts,
   renderSessionsList,
   renderTasks,
   renderTeam,
   renderTurnSummary,
   renderUsage,
+  renderWelcomeBanner,
 } from "./render.js";
+import { LiveView } from "./tui/live-view.js";
+import { TerminalLauncher } from "./tui/terminal-launcher.js";
+import { style, supportsColor } from "./tui/theme.js";
+
+const SLASH_COMMANDS = [
+  "/help",
+  "/doctor",
+  "/connect",
+  "/model",
+  "/dev",
+  "/agents",
+  "/team",
+  "/plan",
+  "/assign",
+  "/tasks",
+  "/chat",
+  "/broadcast",
+  "/discuss",
+  "/run",
+  "/review",
+  "/background",
+  "/status",
+  "/usage",
+  "/resume",
+  "/approve",
+  "/deny",
+  "/stop",
+  "/settings",
+  "/quit",
+] as const;
 
 export interface KynroCliOptions {
   projectRoot: string;
@@ -56,6 +90,8 @@ export interface KynroCliOptions {
   registry?: AdapterRegistry;
   detachedWorker?: boolean;
   columns?: number;
+  styled?: boolean;
+  autoLaunchTerminals?: boolean;
   write?: (text: string) => void;
 }
 
@@ -66,11 +102,19 @@ export class KynroCli {
   private readonly registry: AdapterRegistry;
   private readonly allowedProviders?: ProviderId[];
   private readonly columns: number;
+  private readonly styled: boolean;
+  private readonly autoLaunchTerminals: boolean;
   private readonly writeFn: (text: string) => void;
+  private readonly liveView: LiveView;
 
   private readonly detached: boolean;
   private worker: SessionWorker | null = null;
   private client: WorkerClient | null = null;
+  private currentSocketPath: string | null = null;
+  private currentTokenFile: string | null = null;
+  private ownTokenFile = false;
+  private terminalLauncher: TerminalLauncher | null = null;
+  private latestSnapshot: SessionSnapshot | null = null;
   private lastSeq = 0;
 
   constructor(opts: KynroCliOptions) {
@@ -82,10 +126,17 @@ export class KynroCli {
     this.registry = opts.registry ?? createDefaultRegistry(this.projectRoot);
     this.allowedProviders = opts.allowedProviders;
     this.columns = opts.columns ?? (process.stdout.columns || 80);
+    this.styled = opts.styled ?? Boolean(process.stdout.isTTY && supportsColor() && !opts.write);
+    this.autoLaunchTerminals = opts.autoLaunchTerminals ?? this.styled;
     this.writeFn = opts.write ?? ((text) => process.stdout.write(`${text}\n`));
+    this.liveView = new LiveView({
+      enabled: this.styled && !opts.write,
+      columns: () => process.stdout.columns || this.columns,
+    });
   }
 
   private emit(text: string): void {
+    this.liveView.clear();
     this.writeFn(text);
   }
 
@@ -109,12 +160,35 @@ export class KynroCli {
         store.close();
       }
     }
-    if (this.detached) return this.connectDaemon(options);
+    if (this.detached) {
+      const snap = await this.connectDaemon(options);
+      this.configureTerminalLauncher(socketPath, socketPath + ".token", false);
+      return snap;
+    }
 
     const worker = new SessionWorker({ ...options, registry: this.registry });
     await worker.start();
     this.worker = worker;
+    const tokenFile = socketPath + ".token";
+    if (this.autoLaunchTerminals) {
+      writeFileSync(tokenFile, worker.token, { mode: 0o600 });
+      this.configureTerminalLauncher(socketPath, tokenFile, true);
+    }
     return this.attach(new WorkerClient({ socketPath, token: worker.token }));
+  }
+
+  private configureTerminalLauncher(socketPath: string, tokenFile: string, ownTokenFile: boolean): void {
+    this.currentSocketPath = socketPath;
+    this.currentTokenFile = tokenFile;
+    this.ownTokenFile = ownTokenFile;
+    const binPath = fileURLToPath(new URL("./bin.js", import.meta.url));
+    this.terminalLauncher = new TerminalLauncher({
+      binPath,
+      socketPath,
+      tokenFile,
+      projectRoot: this.projectRoot,
+      enabled: this.autoLaunchTerminals,
+    });
   }
 
   private async connectDaemon(options: SessionWorkerOptions): Promise<SessionSnapshot> {
@@ -159,6 +233,8 @@ export class KynroCli {
     );
     this.client = client;
     this.lastSeq = attached.snapshot.lastSeq;
+    this.latestSnapshot = attached.snapshot;
+    this.liveView.syncTeamMembers(attached.snapshot.team);
     return attached.snapshot;
   }
 
@@ -166,11 +242,18 @@ export class KynroCli {
     if (event.seq > this.lastSeq) {
       this.lastSeq = event.seq;
     }
+    this.liveView.handleEvent(event);
+
     if (event.type === "approval.requested") {
       if (!this.worker && this.client) {
         void this.client.call<SessionSnapshot>("snapshot").then((snapshot) => {
+          this.latestSnapshot = snapshot;
           const approval = snapshot.pendingApprovals.find(a => a.id === event.payload.approvalId);
-          if (approval) this.emit(renderApprovalCard(approval));
+          if (approval) {
+            const card = renderApprovalCard(approval, { styled: this.styled });
+            if (this.styled) this.liveView.printAbove(card);
+            else this.emit(card);
+          }
         }).catch(() => {});
         return;
       }
@@ -178,7 +261,9 @@ export class KynroCli {
       const apprId = String(event.payload.approvalId ?? "");
       const appr = snap?.pendingApprovals.find((a) => a.id === apprId);
       if (appr) {
-        this.emit(renderApprovalCard(appr));
+        const card = renderApprovalCard(appr, { styled: this.styled });
+        if (this.styled) this.liveView.printAbove(card);
+        else this.emit(card);
       }
     }
   }
@@ -189,16 +274,19 @@ export class KynroCli {
 
   async executeInput(rawInput: string): Promise<{ output: string; shouldExit?: boolean }> {
     const parsed = parseCliInput(rawInput);
-    if (parsed.kind === "help") return { output: renderHelp() };
+    const renderOpts = { styled: this.styled };
+    if (parsed.kind === "help") return { output: renderHelp(renderOpts) };
     if (parsed.kind === "resume") {
       if (parsed.sessionId) {
         const snap = await this.openSession(parsed.sessionId);
-        return { output: `[OK] Resumed session ${snap.sessionId}\n${renderHeader(snap, this.columns)}` };
+        return {
+          output: `[OK] Resumed session ${snap.sessionId}\n${renderHeader(snap, this.columns, renderOpts)}`,
+        };
       }
-      if (!existsSync(this.dbPath)) return { output: renderSessionsList([]) };
+      if (!existsSync(this.dbPath)) return { output: renderSessionsList([], renderOpts) };
       const store = new SessionStore({ dbPath: this.dbPath });
       try {
-        return { output: renderSessionsList(store.listSessions(20)) };
+        return { output: renderSessionsList(store.listSessions(20), renderOpts) };
       } finally {
         store.close();
       }
@@ -208,11 +296,17 @@ export class KynroCli {
 
     switch (parsed.kind) {
       case "quit":
-        return { output: "Detached from session.", shouldExit: true };
+        return { output: this.styled ? style.muted("Detached from session.") : "Detached from session.", shouldExit: true };
 
       case "doctor": {
-        const probes = await client.call<ProbeResult[]>("doctor");
-        return { output: renderDoctor(probes, this.columns) };
+        this.liveView.startCommand("Probing native CLIs & quotas…");
+        try {
+          const probes = await client.call<ProbeResult[]>("doctor");
+          this.liveView.finishCommand();
+          return { output: renderDoctor(probes, this.columns, renderOpts) };
+        } finally {
+          this.liveView.finishCommand();
+        }
       }
 
       case "connect": {
@@ -234,17 +328,29 @@ export class KynroCli {
       case "model": {
         if (!parsed.target) {
           const snap = await client.call<SessionSnapshot>("snapshot");
+          this.latestSnapshot = snap;
           const probes = await client.call<ProbeResult[]>("doctor");
           return {
-            output: [renderHeader(snap, this.columns), "", renderDoctor(probes, this.columns)].join("\n"),
+            output: [
+              renderHeader(snap, this.columns, renderOpts),
+              "",
+              renderDoctor(probes, this.columns, renderOpts),
+            ].join("\n"),
           };
         }
         const { provider, model } = parseProviderModelTarget(parsed.target);
-        const res = await client.call<SwitchMasterResult>("master.switch", {
-          provider,
-          model,
-          reason: "user /model",
-        });
+        this.liveView.startCommand(`Switching Master to ${parsed.target}…`);
+        let res: SwitchMasterResult;
+        try {
+          res = await client.call<SwitchMasterResult>("master.switch", {
+            provider,
+            model,
+            reason: "user /model",
+          });
+        } finally {
+          this.liveView.finishCommand();
+        }
+        this.latestSnapshot = res.snapshot;
         if (!res.ok) {
           return {
             output: [
@@ -267,31 +373,70 @@ export class KynroCli {
 
       case "status": {
         const snap = await client.call<SessionSnapshot>("snapshot");
-        const parts = [renderHeader(snap, this.columns)];
+        this.latestSnapshot = snap;
+        this.liveView.syncTeamMembers(snap.team);
+        const parts = [renderHeader(snap, this.columns, renderOpts)];
         if (snap.team.length > 0) {
-          parts.push("", renderTeam(snap.team));
+          parts.push(
+            "",
+            renderTeam(snap.team, {
+              ...renderOpts,
+              liveStates: this.liveView.getAgentStates(),
+              columns: this.columns,
+            }),
+          );
         }
         for (const appr of snap.pendingApprovals) {
-          parts.push("", renderApprovalCard(appr));
+          parts.push("", renderApprovalCard(appr, renderOpts));
         }
         return { output: parts.join("\n") };
       }
 
       case "dev": {
-        const specs: TeamMemberSpec[] = parsed.args.map((arg, idx) => {
-          const [provider, role] = arg.split(":");
-          return {
-            provider: (provider ?? "codex") as ProviderId,
-            ...(role ? { role: role as AgentRole } : {}),
-            priority: idx + 1,
-          };
-        });
-        const res = await client.call<DevTeamResult>("team.dev", {
-          ...(specs.length > 0 ? { specs } : {}),
-        });
+        const { specs: parsedSpecs, noTerminal } = parseDevArgs(parsed.args);
+        const specs: TeamMemberSpec[] = parsedSpecs.map((s) => ({
+          provider: s.provider,
+          ...(s.role ? { role: s.role } : {}),
+          priority: s.priority,
+        }));
+        this.liveView.startCommand("Initializing /dev multi-agent team…");
+        let res: DevTeamResult;
+        try {
+          res = await client.call<DevTeamResult>("team.dev", {
+            ...(specs.length > 0 ? { specs } : {}),
+          });
+        } finally {
+          this.liveView.finishCommand();
+        }
+        this.liveView.syncTeamMembers(res.members);
+        if (this.latestSnapshot) {
+          this.latestSnapshot = { ...this.latestSnapshot, team: res.members };
+        }
+
+        const launchedNotes: string[] = [];
+        if (this.terminalLauncher && this.autoLaunchTerminals && !noTerminal) {
+          for (const member of res.members) {
+            const launch = this.terminalLauncher.launchForMember(member);
+            if (launch.launched) {
+              launchedNotes.push(
+                this.styled
+                  ? `${style.accent("↗")} Opened ${style.bold(launch.backend)} monitor for ${style.bold(member.instanceId)} ${style.muted(`(${member.role})`)}`
+                  : `[TERMINAL] Opened ${launch.backend} monitor for ${member.instanceId} (${member.role})`,
+              );
+            }
+          }
+        }
+
         const lines = [
-          `[OK] /dev initialized ${res.members.length} team member(s) (parallelWorktrees=${res.parallelWorktreesEnabled})`,
-          renderTeam(res.members),
+          this.styled
+            ? `${style.success("✓")} Initialized ${style.bold(String(res.members.length))} team member(s) ${style.subtle(`(parallelWorktrees=${res.parallelWorktreesEnabled})`)}`
+            : `[OK] /dev initialized ${res.members.length} team member(s) (parallelWorktrees=${res.parallelWorktreesEnabled})`,
+          renderTeam(res.members, {
+            ...renderOpts,
+            liveStates: this.liveView.getAgentStates(),
+            columns: this.columns,
+          }),
+          ...launchedNotes,
         ];
         if (res.worktreeNotice) {
           lines.push(`[NOTE] ${res.worktreeNotice}`);
@@ -304,7 +449,14 @@ export class KynroCli {
 
       case "agents": {
         const members = await client.call<TeamMember[]>("team.list");
-        return { output: renderTeam(members) };
+        this.liveView.syncTeamMembers(members);
+        return {
+          output: renderTeam(members, {
+            ...renderOpts,
+            liveStates: this.liveView.getAgentStates(),
+            columns: this.columns,
+          }),
+        };
       }
 
       case "team": {
@@ -314,10 +466,15 @@ export class KynroCli {
           return { output: `[OK] Updated ${updated.instanceId} role -> ${updated.role}` };
         }
         const members = await client.call<TeamMember[]>("team.list");
+        this.liveView.syncTeamMembers(members);
         return {
           output: [
-            renderTeam(members),
-            "Update role with: /team role <instanceId> <lead|frontend|backend|reviewer|qa|general>",
+            renderTeam(members, {
+              ...renderOpts,
+              liveStates: this.liveView.getAgentStates(),
+              columns: this.columns,
+            }),
+            "Update role with: /team role <instanceId> <lead|planner|frontend|backend|reviewer|qa|general>",
           ].join("\n"),
         };
       }
@@ -367,15 +524,24 @@ export class KynroCli {
               ];
         const goal = parsed.args.slice(1).join(" ");
         if (template === "--auto" && !goal) return { output: "[ERR] Usage: /plan --auto <goal>" };
-        const res = await client.call<PlanValidationResult>("plan.create",
-          template === "--auto" ? { goal } : { tasks }, 300000);
+        if (template === "--auto") this.liveView.startCommand(`Planning task DAG for: ${goal}`);
+        let res: PlanValidationResult;
+        try {
+          res = await client.call<PlanValidationResult>(
+            "plan.create",
+            template === "--auto" ? { goal } : { tasks },
+            300000,
+          );
+        } finally {
+          this.liveView.finishCommand();
+        }
         if (!res.ok) {
           return { output: `[ERR] Plan rejected: ${res.reason ?? "invalid DAG"}` };
         }
         return {
           output: [
             `[OK] Plan validated (mode=${res.mode}, waves=${res.waves.map((w) => `[${w.join(",")}]`).join(" -> ")})`,
-            renderTasks(res.tasks),
+            renderTasks(res.tasks, { ...renderOpts, columns: this.columns }),
           ].join("\n"),
         };
       }
@@ -393,7 +559,7 @@ export class KynroCli {
 
       case "tasks": {
         const tasks = await client.call<TaskNode[]>("tasks.list");
-        return { output: renderTasks(tasks) };
+        return { output: renderTasks(tasks, { ...renderOpts, columns: this.columns }) };
       }
 
       case "chat": {
@@ -452,7 +618,13 @@ export class KynroCli {
       case "run": {
         const [taskId, ...paths] = parsed.args;
         if (!taskId) return { output: "[ERR] Usage: /run <taskId> [paths...]" };
-        const result = await client.call<{ ok: boolean; output: string }>("task.run", { taskId, paths }, 300000);
+        this.liveView.startCommand(`Running ${taskId === "--ready" ? "ready tasks in parallel" : `task ${taskId}`}…`);
+        let result: { ok: boolean; output: string };
+        try {
+          result = await client.call<{ ok: boolean; output: string }>("task.run", { taskId, paths }, 300000);
+        } finally {
+          this.liveView.finishCommand();
+        }
         return { output: `${result.ok ? "[OK]" : "[ERR]"} ${result.output}` };
       }
 
@@ -460,11 +632,17 @@ export class KynroCli {
         if (!parsed.taskId || !parsed.reviewerId) {
           return { output: "[ERR] Usage: /review <taskId> <reviewerId>" };
         }
-        const res = await client.call<{ ok: boolean; verified: boolean; reason?: string; comments?: string }>(
-          "review.run",
-          { taskId: parsed.taskId, reviewerInstanceId: parsed.reviewerId },
-          300000,
-        );
+        this.liveView.startCommand(`Cross-reviewing ${parsed.taskId} with ${parsed.reviewerId}…`);
+        let res: { ok: boolean; verified: boolean; reason?: string; comments?: string };
+        try {
+          res = await client.call<{ ok: boolean; verified: boolean; reason?: string; comments?: string }>(
+            "review.run",
+            { taskId: parsed.taskId, reviewerInstanceId: parsed.reviewerId },
+            300000,
+          );
+        } finally {
+          this.liveView.finishCommand();
+        }
         if (!res.ok) return { output: `[ERR] Cross-review rejected: ${res.reason}` };
         return {
           output: `[OK] Cross-review recorded for ${parsed.taskId} (verified=${res.verified})\n${res.comments ?? ""}`,
@@ -496,7 +674,7 @@ export class KynroCli {
 
       case "usage": {
         const readings = await client.call<UsageReading[]>("usage.read");
-        return { output: renderUsage(readings) };
+        return { output: renderUsage(readings, renderOpts) };
       }
 
       case "approve": {
@@ -584,8 +762,14 @@ export class KynroCli {
 
       case "prompt": {
         if (!parsed.text) return { output: "" };
-        const summary = await client.call<TurnSummary>("turn.submit", { prompt: parsed.text }, 300000);
-        return { output: renderTurnSummary(summary) };
+        this.liveView.startCommand("Thinking…");
+        let summary: TurnSummary;
+        try {
+          summary = await client.call<TurnSummary>("turn.submit", { prompt: parsed.text }, 300000);
+        } finally {
+          this.liveView.finishCommand();
+        }
+        return { output: renderTurnSummary(summary, renderOpts) };
       }
 
       case "unknown":
@@ -597,18 +781,23 @@ export class KynroCli {
 
   async runRepl(sessionId?: string, provider?: ProviderId): Promise<void> {
     const snap = await this.openSession(sessionId, provider);
-    this.emit(renderHeader(snap, this.columns));
-    this.emit("Type /help for commands, or enter a coding request.");
+    this.emit(renderWelcomeBanner(snap, this.columns, { styled: this.styled }));
 
     const rl = createInterface({
       input: process.stdin,
       output: process.stdout,
-      prompt: "kynro> ",
+      prompt: renderPrompt(snap, this.styled),
+      completer: (line: string) => {
+        if (!line.startsWith("/")) return [[], line];
+        const hits = SLASH_COMMANDS.filter((c) => c.startsWith(line));
+        return [hits.length > 0 ? [...hits] : [...SLASH_COMMANDS], line];
+      },
     });
 
     let closed = false;
     rl.once("close", () => { closed = true; });
     const shutdown = () => {
+      this.liveView.dispose();
       rl.close();
       void this.close();
     };
@@ -622,18 +811,33 @@ export class KynroCli {
           if (res.output) this.emit(res.output);
           if (res.shouldExit) break;
         } catch (err) {
-          this.emit(`[ERR] ${(err as Error).message}`);
+          this.liveView.finishCommand();
+          this.emit(this.styled ? `${style.error("✗")} ${style.error((err as Error).message)}` : `[ERR] ${(err as Error).message}`);
         }
+        rl.setPrompt(renderPrompt(this.latestSnapshot, this.styled));
         if (process.stdin.isTTY && !closed) rl.prompt();
       }
     } finally {
       for (const signal of signals) process.off(signal, shutdown);
+      this.liveView.dispose();
       rl.close();
       await this.close();
     }
   }
 
   async close(): Promise<void> {
+    this.liveView.dispose();
+    if (this.ownTokenFile && this.currentTokenFile) {
+      try {
+        rmSync(this.currentTokenFile, { force: true });
+      } catch {
+        // ignore
+      }
+      this.ownTokenFile = false;
+    }
+    this.currentSocketPath = null;
+    this.currentTokenFile = null;
+    this.terminalLauncher = null;
     if (this.client) {
       const client = this.client;
       this.client = null;

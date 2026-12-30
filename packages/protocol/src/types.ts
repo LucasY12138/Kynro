@@ -30,7 +30,7 @@ export type ActionKind =
   | "destructive"
   | "data_share";
 
-export type AgentRole = "lead" | "frontend" | "backend" | "reviewer" | "qa" | "general";
+export type AgentRole = "lead" | "planner" | "frontend" | "backend" | "reviewer" | "qa" | "general";
 
 export type TaskStatus =
   | "pending"
@@ -216,10 +216,18 @@ export type SessionEventType =
   | "master.switched"
   | "master.switch_rejected"
   | "turn.started"
+  | "turn.thinking"
+  | "turn.progress"
   | "turn.delta"
   | "turn.completed"
   | "turn.cancelled"
   | "turn.failed"
+  | "agent.started"
+  | "agent.thinking"
+  | "agent.delta"
+  | "agent.tool"
+  | "agent.completed"
+  | "agent.failed"
   | "tool.authorized"
   | "tool.denied"
   | "tool.executed"
@@ -279,6 +287,7 @@ export interface TurnSummary {
 export type WorkerMethod =
   | "ping"
   | "attach"
+  | "observe"
   | "detach"
   | "snapshot"
   | "events.since"

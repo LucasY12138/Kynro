@@ -251,6 +251,39 @@ export class CodexAdapter implements AgentAdapter {
           const turn = params.turn as { id?: string } | undefined;
           if (turn?.id) this.activeTurnId = turn.id;
         }
+        if (
+          msg.method === "item/reasoning/summaryTextDelta" ||
+          msg.method === "item/reasoning/textDelta"
+        ) {
+          const delta = String(params.delta ?? "");
+          if (delta) {
+            onEvent?.({ type: "thinking", text: delta });
+          }
+        }
+        if (msg.method === "item/started") {
+          const item = params.item as
+            | {
+                type?: string;
+                command?: string | string[];
+                tool?: string;
+                name?: string;
+                changes?: Array<{ path?: string }>;
+              }
+            | undefined;
+          if (item?.type === "commandExecution") {
+            const cmd = Array.isArray(item.command) ? item.command.join(" ") : String(item.command ?? "");
+            onEvent?.({ type: "tool_status", tool: "command", status: "started", ...(cmd ? { detail: cmd } : {}) });
+          } else if (item?.type === "fileChange") {
+            const paths = (item.changes ?? []).map((c) => c.path).filter(Boolean).join(", ");
+            onEvent?.({ type: "tool_status", tool: "file_edit", status: "started", ...(paths ? { detail: paths } : {}) });
+          } else if (item?.type === "mcpToolCall" || item?.type === "webSearch") {
+            onEvent?.({
+              type: "tool_status",
+              tool: item.tool ?? item.name ?? item.type,
+              status: "started",
+            });
+          }
+        }
         if (msg.method === "item/agentMessage/delta") {
           const delta = String(params.delta ?? "");
           if (delta) {
@@ -259,9 +292,41 @@ export class CodexAdapter implements AgentAdapter {
           }
         }
         if (msg.method === "item/completed") {
-          const item = params.item as { type?: string; text?: string } | undefined;
+          const item = params.item as
+            | {
+                type?: string;
+                text?: string;
+                status?: string;
+                command?: string | string[];
+                tool?: string;
+                name?: string;
+                changes?: Array<{ path?: string }>;
+              }
+            | undefined;
           if (item?.type === "agentMessage" && typeof item.text === "string") {
             responseText = item.text;
+          } else if (item?.type === "commandExecution") {
+            const cmd = Array.isArray(item.command) ? item.command.join(" ") : String(item.command ?? "");
+            onEvent?.({
+              type: "tool_status",
+              tool: "command",
+              status: item.status === "failed" ? "failed" : "completed",
+              ...(cmd ? { detail: cmd } : {}),
+            });
+          } else if (item?.type === "fileChange") {
+            const paths = (item.changes ?? []).map((c) => c.path).filter(Boolean).join(", ");
+            onEvent?.({
+              type: "tool_status",
+              tool: "file_edit",
+              status: item.status === "failed" ? "failed" : "completed",
+              ...(paths ? { detail: paths } : {}),
+            });
+          } else if (item?.type === "mcpToolCall" || item?.type === "webSearch") {
+            onEvent?.({
+              type: "tool_status",
+              tool: item.tool ?? item.name ?? item.type,
+              status: item.status === "failed" ? "failed" : "completed",
+            });
           }
         }
         if (msg.method === "turn/completed") {

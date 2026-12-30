@@ -3,6 +3,7 @@ import { existsSync, realpathSync, mkdtempSync, readFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentAdapter, AdapterRegistry } from "@kynro/adapters";
+import type { SessionEventType } from "@kynro/protocol";
 import { PolicyEngine } from "@kynro/policy";
 import type { SessionStore } from "@kynro/store";
 import { redactText } from "@kynro/store";
@@ -22,6 +23,13 @@ interface Candidate {
   epoch: number;
 }
 
+export type TeamEventEmitter = (
+  type: SessionEventType,
+  actor: string,
+  payload: Record<string, unknown>,
+  opts?: { persist?: boolean },
+) => void;
+
 export class TeamExecution {
   private readonly active = new Set<AgentAdapter>();
   private readonly abort = new AbortController();
@@ -33,7 +41,14 @@ export class TeamExecution {
     private readonly planner: TeamPlanner,
     private readonly workspace: WorkspaceManager,
     private readonly comms: CommsAndReviewEngine,
+    private readonly emitEvent?: TeamEventEmitter,
   ) {}
+
+  private setMemberStatus(instanceId: string, status: "ready" | "busy"): void {
+    const member = this.store.listTeamMembers(this.sessionId).find((m) => m.instanceId === instanceId);
+    if (!member || member.status === status) return;
+    this.store.upsertTeamMember(this.sessionId, { ...member, status });
+  }
 
   private snapshot() {
     if (this.abort.signal.aborted) throw new Error("Team stopped");
@@ -75,7 +90,11 @@ export class TeamExecution {
     return { ...result, replies };
   }
 
-  async ask(instanceId: string, prompt: string): Promise<string> {
+  async ask(
+    instanceId: string,
+    prompt: string,
+    meta?: { phase?: string; taskId?: string; detail?: string },
+  ): Promise<string> {
     const snap = this.snapshot();
     const member = snap.team.find((m) => m.instanceId === instanceId);
     if (!member || member.status === "unavailable") throw new Error(`Unavailable member: ${instanceId}`);
@@ -93,6 +112,24 @@ export class TeamExecution {
       throw new Error("Provider outside background consent");
     }
 
+    const startTime = Date.now();
+    const phase = meta?.phase ?? "working";
+    this.setMemberStatus(instanceId, "busy");
+    this.emitEvent?.(
+      "agent.started",
+      instanceId,
+      {
+        instanceId,
+        provider,
+        role: member.role,
+        phase,
+        ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+        ...(meta?.detail ? { detail: meta.detail } : {}),
+        worktreePath: member.worktreePath,
+      },
+      { persist: true },
+    );
+
     // Give each participant a fresh session with only the supplied context.
     const cwd = mkdtempSync(join(tmpdir(), "kynro-member-"));
     let adapter: AgentAdapter | undefined;
@@ -109,15 +146,90 @@ export class TeamExecution {
       if (!check.ok) throw new Error(check.reason);
       await adapter.start({ cwd, readOnly: true, model: member.model });
       if (this.snapshot().masterEpoch !== snap.masterEpoch) throw new Error("Stale Master");
-      const result = await adapter.send({
-        prompt: `You are ${instanceId} (${member.role}). Use only the supplied context. Do not invoke tools.\n${prompt}`,
-      });
+      const result = await adapter.send(
+        {
+          prompt: `You are ${instanceId} (${member.role}). Use only the supplied context. Do not invoke tools.\n${prompt}`,
+        },
+        (ev) => {
+          if (ev.type === "thinking") {
+            this.emitEvent?.("agent.thinking", instanceId, {
+              instanceId,
+              provider,
+              role: member.role,
+              text: ev.text,
+              ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+            });
+          } else if (ev.type === "delta") {
+            this.emitEvent?.("agent.delta", instanceId, {
+              instanceId,
+              provider,
+              role: member.role,
+              text: ev.text,
+              ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+            });
+          } else if (ev.type === "tool_status") {
+            this.emitEvent?.("agent.tool", instanceId, {
+              instanceId,
+              provider,
+              role: member.role,
+              tool: ev.tool,
+              status: ev.status,
+              ...(ev.detail ? { detail: ev.detail } : {}),
+              ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+            });
+          } else if (ev.type === "notice") {
+            this.emitEvent?.("agent.tool", instanceId, {
+              instanceId,
+              provider,
+              role: member.role,
+              tool: "notice",
+              status: "running",
+              detail: ev.message,
+              ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+            });
+          }
+        },
+      );
       if (this.snapshot().masterEpoch !== snap.masterEpoch) throw new Error("Stale Master");
       if (result.status !== "completed" || !result.responseText.trim()) {
         throw new Error(result.error ?? "Incomplete agent response");
       }
-      return result.responseText.trim();
+      const trimmed = result.responseText.trim();
+      this.emitEvent?.(
+        "agent.completed",
+        instanceId,
+        {
+          instanceId,
+          provider,
+          role: member.role,
+          phase,
+          ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+          ...(meta?.detail ? { detail: meta.detail } : {}),
+          durationMs: Date.now() - startTime,
+          summary: trimmed.slice(0, 200),
+        },
+        { persist: true },
+      );
+      return trimmed;
+    } catch (error) {
+      this.emitEvent?.(
+        "agent.failed",
+        instanceId,
+        {
+          instanceId,
+          provider,
+          role: member.role,
+          phase,
+          ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+          ...(meta?.detail ? { detail: meta.detail } : {}),
+          durationMs: Date.now() - startTime,
+          error: (error as Error).message,
+        },
+        { persist: true },
+      );
+      throw error;
     } finally {
+      this.setMemberStatus(instanceId, "ready");
       if (adapter) {
         this.active.delete(adapter);
         await adapter.close();
@@ -144,6 +256,7 @@ export class TeamExecution {
           members: snap.team.map(({ instanceId, role }) => ({ instanceId, role })),
         }),
       ].join("\n"),
+      { phase: "planning", detail: goal },
     );
     const tasks: ProposedTask[] = JSON.parse(response)?.tasks;
     if (
@@ -270,6 +383,7 @@ export class TeamExecution {
           'Implement the task. Return only JSON with complete changed text files: {"files":[{"path":"...","content":"..."}]}',
           JSON.stringify({ task: task.title, files, dependencies, messages }),
         ].join("\n"),
+        { phase: "implementing", taskId, detail: task.title },
       );
       const result = JSON.parse(reply);
       if (!Array.isArray(result?.files) || !result.files.length) throw new Error("No proposed files");
@@ -393,6 +507,7 @@ export class TeamExecution {
           patch: diff.unifiedDiff,
         }),
       ].join("\n"),
+      { phase: "reviewing", taskId, detail: original.title },
     );
     const review = JSON.parse(response);
     if (

@@ -1,9 +1,34 @@
 #!/usr/bin/env node
 import type { ProviderId } from "@kynro/protocol";
 import { KynroCli } from "./app.js";
+import { runAgentWatch } from "./tui/agent-watch.js";
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args[0] === "watch") {
+    let socketPath = "";
+    let tokenFile = "";
+    let instanceId = "";
+    let provider = "codex";
+    let role = "general";
+    let worktreePath: string | undefined;
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]!;
+      if (a === "--socket" && args[i + 1]) socketPath = args[++i]!;
+      else if (a === "--token-file" && args[i + 1]) tokenFile = args[++i]!;
+      else if (a === "--agent" && args[i + 1]) instanceId = args[++i]!;
+      else if (a === "--provider" && args[i + 1]) provider = args[++i]!;
+      else if (a === "--role" && args[i + 1]) role = args[++i]!;
+      else if (a === "--worktree" && args[i + 1]) worktreePath = args[++i]!;
+    }
+    if (!socketPath || !tokenFile || !instanceId) {
+      process.stderr.write("[ERR] Usage: kynro watch --socket <path> --token-file <path> --agent <id>\n");
+      process.exitCode = 1;
+      return;
+    }
+    await runAgentWatch({ socketPath, tokenFile, instanceId, provider, role, ...(worktreePath ? { worktreePath } : {}) });
+    return;
+  }
   let projectRoot = process.cwd();
   let sessionId: string | undefined;
   let provider: ProviderId | undefined;

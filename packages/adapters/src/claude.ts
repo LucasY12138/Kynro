@@ -190,15 +190,51 @@ export class ClaudeAdapter implements AgentAdapter {
         resolve(res);
       };
       const unsub = this.channel!.onEvent((msg) => {
+        if (msg.type === "stream_event") {
+          const event = msg.event as
+            | { type?: string; delta?: { type?: string; thinking?: string; text?: string } }
+            | undefined;
+          if (event?.type === "content_block_delta") {
+            if (event.delta?.type === "thinking_delta" && event.delta.thinking) {
+              onEvent?.({ type: "thinking", text: event.delta.thinking });
+            } else if (event.delta?.type === "text_delta" && event.delta.text) {
+              responseText += event.delta.text;
+              onEvent?.({ type: "delta", text: event.delta.text });
+            }
+          }
+        }
         if (msg.type === "assistant") {
-          const message = msg.message as { content?: Array<{ type?: string; text?: string }> } | undefined;
-          const chunk = (message?.content ?? [])
-            .filter((c) => c.type === "text" && typeof c.text === "string")
-            .map((c) => c.text)
-            .join("");
-          if (chunk) {
-            responseText += chunk;
-            onEvent?.({ type: "delta", text: chunk });
+          const message = msg.message as
+            | {
+                content?: Array<{
+                  type?: string;
+                  text?: string;
+                  thinking?: string;
+                  name?: string;
+                  input?: Record<string, unknown>;
+                }>;
+              }
+            | undefined;
+          for (const block of message?.content ?? []) {
+            if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
+              onEvent?.({ type: "thinking", text: block.thinking });
+            } else if (block.type === "tool_use" && block.name) {
+              const detail =
+                typeof block.input?.command === "string"
+                  ? block.input.command
+                  : typeof block.input?.path === "string"
+                    ? block.input.path
+                    : undefined;
+              onEvent?.({
+                type: "tool_status",
+                tool: block.name,
+                status: "started",
+                ...(detail ? { detail } : {}),
+              });
+            } else if (block.type === "text" && typeof block.text === "string" && block.text) {
+              responseText += block.text;
+              onEvent?.({ type: "delta", text: block.text });
+            }
           }
         }
         if (msg.type === "result") {

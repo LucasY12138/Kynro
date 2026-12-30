@@ -189,3 +189,53 @@ test("SIGKILL crash recovery never replays side effects and denied commands leav
   assert.equal(verifyStore.listActionExecutions(sessionId).length, 1);
   verifyStore.close();
 });
+
+test("read-only observe client receives live agent events while mutating RPCs stay locked", async (t) => {
+  const dir = tempDir(t);
+  const dbPath = join(dir, "obs.db");
+  const sockPath = join(dir, "run", "obs.sock");
+
+  const registry = new AdapterRegistry();
+  registry.register(
+    new FakeAdapter({
+      provider: "codex",
+      version: "0.180.0",
+      onTurn: async () => ({ status: "completed", responseText: "Plan ready." }),
+    }),
+  );
+
+  const worker = new SessionWorker({ dbPath, socketPath: sockPath, projectRoot: dir, registry });
+  await worker.start();
+  t.after(() => worker.stop());
+
+  const controller = new WorkerClient({ socketPath: sockPath, token: worker.token, controllerId: "main-cli" });
+  await controller.call("attach", { fromSeq: 0 });
+  t.after(() => controller.close());
+
+  const observer = new WorkerClient({ socketPath: sockPath, token: worker.token, controllerId: "watch-codex#1" });
+  const observedEvents: SessionEvent[] = [];
+  observer.onEvent((e) => observedEvents.push(e));
+  t.after(() => observer.close());
+
+  const obsInit = await observer.call<{ snapshot: SessionSnapshot }>("observe", { fromSeq: 0 });
+  assert.equal(obsInit.snapshot.masterProvider, "codex");
+
+  // Observer must NOT be allowed to mutate session state
+  await assert.rejects(() => observer.call("turn.submit", { prompt: "hijack" }), /Only one active controller/);
+
+  // Controller initializes team and sends message to codex#1
+  await controller.call("team.dev", { specs: [{ provider: "codex", role: "planner", priority: 1 }] });
+  await controller.call("message.send", { from: "user", to: "codex#1", body: "Outline steps" });
+
+  // Wait briefly for separate observer Unix socket to flush pushed frames
+  const deadline = Date.now() + 1000;
+  while (
+    Date.now() < deadline &&
+    !observedEvents.some((e) => e.type === "agent.completed" && e.payload.instanceId === "codex#1")
+  ) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+
+  assert.ok(observedEvents.some((e) => e.type === "agent.started" && e.payload.instanceId === "codex#1"));
+  assert.ok(observedEvents.some((e) => e.type === "agent.completed" && e.payload.instanceId === "codex#1"));
+});

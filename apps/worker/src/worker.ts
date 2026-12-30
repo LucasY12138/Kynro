@@ -59,6 +59,7 @@ export class SessionWorker {
   private readonly server: Server;
   private readonly stopOnForegroundDisconnect: boolean;
   private readonly sockets = new Set<Socket>();
+  private readonly observers = new Set<Socket>();
   private activeController: { id: string; socket: Socket } | null = null;
   private stopped = false;
   private readonly inFlight = new Set<Promise<void>>();
@@ -106,7 +107,22 @@ export class SessionWorker {
       store: this.store,
       sessionId: this.sessionId,
     });
-    this.team = new TeamExecution(this.sessionId, this.store, registry, this.planner, this.workspace, this.comms);
+    this.team = new TeamExecution(
+      this.sessionId,
+      this.store,
+      registry,
+      this.planner,
+      this.workspace,
+      this.comms,
+      (type, actor, payload, opts) => {
+        if (opts?.persist) {
+          const evt = this.store.appendEvent(this.sessionId, type, actor, payload);
+          this.pushEvent(evt);
+        } else {
+          this.core.emitLiveEvent(type, actor, payload);
+        }
+      },
+    );
     this.failover = new FailoverManager({
       store: this.store,
       core: this.core,
@@ -154,17 +170,30 @@ export class SessionWorker {
   }
 
   private pushEvent(event: SessionEvent): void {
-    const controller = this.activeController;
-    if (!controller || controller.socket.destroyed) return;
     const frame: WorkerPushFrame = {
       protocolVersion: PROTOCOL_VERSION,
       kind: "event",
       event,
     };
-    try {
-      controller.socket.write(`${JSON.stringify(frame)}\n`);
-    } catch {
-      // ignore broken pipe
+    const serialized = `${JSON.stringify(frame)}\n`;
+    const controller = this.activeController;
+    if (controller && !controller.socket.destroyed) {
+      try {
+        controller.socket.write(serialized);
+      } catch {
+        // ignore broken pipe
+      }
+    }
+    for (const obs of this.observers) {
+      if (obs.destroyed || obs === controller?.socket) {
+        if (obs.destroyed) this.observers.delete(obs);
+        continue;
+      }
+      try {
+        obs.write(serialized);
+      } catch {
+        this.observers.delete(obs);
+      }
     }
   }
 
@@ -189,6 +218,7 @@ export class SessionWorker {
 
     socket.on("close", () => {
       this.sockets.delete(socket);
+      this.observers.delete(socket);
       rl.close();
       if (this.activeController?.socket === socket) {
         this.activeController = null;
@@ -293,12 +323,13 @@ export class SessionWorker {
       return;
     }
 
-    // Single active controller enforcement for non-ping/non-snapshot calls
+    // Single active controller enforcement for non-ping/non-snapshot/non-observe calls
     if (
       this.activeController &&
       (this.activeController.id !== req.controllerId || this.activeController.socket !== socket) &&
       req.method !== "ping" &&
-      req.method !== "snapshot"
+      req.method !== "snapshot" &&
+      req.method !== "observe"
     ) {
       this.writeResponse(socket, {
         protocolVersion: PROTOCOL_VERSION,
@@ -345,6 +376,16 @@ export class SessionWorker {
         const fromSeq = typeof params.fromSeq === "number" ? params.fromSeq : 0;
         return {
           snapshot: this.core.getSnapshot(),
+          events: this.store.getEventsSince(this.sessionId, fromSeq),
+        };
+      }
+
+      case "observe": {
+        this.observers.add(socket);
+        const fromSeq = typeof params.fromSeq === "number" ? params.fromSeq : 0;
+        return {
+          snapshot: this.core.getSnapshot(),
+          tasks: this.planner.listTasks(),
           events: this.store.getEventsSince(this.sessionId, fromSeq),
         };
       }
@@ -441,11 +482,15 @@ export class SessionWorker {
 
       case "team.dev": {
         const specs = Array.isArray(params.specs) ? (params.specs as TeamMemberSpec[]) : undefined;
-        return this.planner.initDevTeam(specs, {
+        const result = await this.planner.initDevTeam(specs, {
           ...(typeof params.allowExperimental === "boolean"
             ? { allowExperimental: params.allowExperimental }
             : {}),
         });
+        this.core.emitLiveEvent("team.updated", "core", {
+          memberIds: result.members.map((m) => m.instanceId),
+        });
+        return result;
       }
 
       case "team.list":

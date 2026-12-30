@@ -52,8 +52,14 @@ export interface AdapterSendInput {
 }
 
 export type AdapterEvent =
+  | { type: "thinking"; text: string }
   | { type: "delta"; text: string }
-  | { type: "tool_status"; tool: string; status: string }
+  | {
+      type: "tool_status";
+      tool: string;
+      status: "started" | "running" | "completed" | "failed" | string;
+      detail?: string;
+    }
   | { type: "notice"; message: string };
 
 export interface AdapterTurnResult {

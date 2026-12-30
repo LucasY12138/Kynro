@@ -3,13 +3,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
-import type {
-  ApprovalRecord,
-  ProviderId,
-  SessionEvent,
-  SessionSnapshot,
-  TurnSummary,
-  UsageReading,
+import {
+  PROTOCOL_VERSION,
+  type ApprovalRecord,
+  type ProviderId,
+  type SessionEvent,
+  type SessionSnapshot,
+  type TurnSummary,
+  type UsageReading,
 } from "@kynro/protocol";
 import { SessionStore } from "@kynro/store";
 import { PolicyEngine } from "@kynro/policy";
@@ -87,6 +88,33 @@ export class SessionCore {
     payload: Record<string, unknown>,
   ): SessionEvent {
     const evt = this.store.appendEvent(this.sessionId, type, actor, payload);
+    for (const listener of this.eventListeners) {
+      listener(evt);
+    }
+    return evt;
+  }
+
+  /**
+   * Emits a high-frequency live streaming event (thinking/delta/progress) directly to listeners
+   * without bloating the SQLite event log.
+   */
+  emitLiveEvent(
+    type: SessionEvent["type"],
+    actor: string,
+    payload: Record<string, unknown>,
+  ): SessionEvent {
+    const snap = this.store.getSessionSnapshot(this.sessionId);
+    const evt: SessionEvent = {
+      protocolVersion: PROTOCOL_VERSION,
+      eventId: `live_${randomUUID().slice(0, 8)}`,
+      sessionId: this.sessionId,
+      seq: snap?.lastSeq ?? 0,
+      masterEpoch: snap?.masterEpoch ?? 0,
+      type,
+      actor,
+      timestamp: new Date().toISOString(),
+      payload,
+    };
     for (const listener of this.eventListeners) {
       listener(evt);
     }
@@ -419,6 +447,17 @@ export class SessionCore {
     this.activeAbort = abort;
 
     const executeTool = async (proposal: ToolActionProposal): Promise<ToolActionResult> => {
+      const toolDetail =
+        proposal.kind === "command_run"
+          ? [proposal.command, ...(proposal.args ?? [])].filter(Boolean).join(" ")
+          : (proposal.path ?? "");
+      this.emitLiveEvent("turn.progress", provider, {
+        turnId: turn.id,
+        tool: proposal.kind,
+        status: "started",
+        detail: toolDetail,
+      });
+
       // Single-commander check before every single tool execution!
       if (!this.store.verifyMasterEpoch(this.sessionId, provider, turnEpoch)) {
         this.emitEvent("tool.denied", provider, {
@@ -621,8 +660,24 @@ export class SessionCore {
           executeTool,
         },
         (ev) => {
-          if (ev.type === "delta") {
-            this.emitEvent("turn.delta", provider, { turnId: turn.id, text: ev.text });
+          if (ev.type === "thinking") {
+            this.emitLiveEvent("turn.thinking", provider, { turnId: turn.id, text: ev.text });
+          } else if (ev.type === "delta") {
+            this.emitLiveEvent("turn.delta", provider, { turnId: turn.id, text: ev.text });
+          } else if (ev.type === "tool_status") {
+            this.emitLiveEvent("turn.progress", provider, {
+              turnId: turn.id,
+              tool: ev.tool,
+              status: ev.status,
+              ...(ev.detail ? { detail: ev.detail } : {}),
+            });
+          } else if (ev.type === "notice") {
+            this.emitLiveEvent("turn.progress", provider, {
+              turnId: turn.id,
+              tool: "notice",
+              status: "running",
+              detail: ev.message,
+            });
           }
         },
       );

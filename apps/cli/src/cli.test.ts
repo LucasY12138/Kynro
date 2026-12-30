@@ -4,7 +4,17 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AdapterRegistry, FakeAdapter } from "@kynro/adapters";
-import { KynroCli, renderDoctor, renderHeader } from "./index.js";
+import {
+  buildWatchShellCommand,
+  detectTerminalBackend,
+  KynroCli,
+  LiveView,
+  renderDoctor,
+  renderHeader,
+  renderTeam,
+  stripAnsi,
+  visibleWidth,
+} from "./index.js";
 
 function tempDir(t: test.TestContext): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "kynro-cli-")));
@@ -218,4 +228,108 @@ test("normal CLI turn switches on exhausted quota and never replays a started tu
       await cli.close();
     }
   }
+});
+
+test("TUI styled rendering, CJK width alignment, LiveView thinking/team progress, and terminal launcher", async (t) => {
+  const dir = tempDir(t);
+  const registry = new AdapterRegistry();
+  registry.register(new FakeAdapter({ provider: "codex", version: "0.180.0" }));
+  registry.register(new FakeAdapter({ provider: "agy", version: "1.6.5" }));
+
+  // 1. `/dev codex: planner agy: reviewer` (space after colon) parses roles accurately
+  const cli = new KynroCli({ projectRoot: dir, registry, autoLaunchTerminals: false });
+  t.after(() => cli.close());
+  const devRes = await cli.executeInput("/dev codex: planner agy: reviewer");
+  assert.ok(devRes.output.includes("codex#1"));
+  assert.ok(devRes.output.includes("role=planner"));
+  assert.ok(devRes.output.includes("agy#1"));
+  assert.ok(devRes.output.includes("role=reviewer"));
+
+  // 2. Styled rendering uses ANSI box drawing & CJK-aware width
+  const snap = cli.getSnapshot()!;
+  const styledHeader = renderHeader(snap, 88, { styled: true });
+  assert.ok(styledHeader.includes("\u001b["));
+  assert.ok(styledHeader.includes("╭─"));
+  assert.equal(visibleWidth("中文AB"), 6);
+
+  const styledTeam = renderTeam(snap.team, { styled: true, columns: 88 });
+  assert.ok(stripAnsi(styledTeam).includes("codex#1"));
+  assert.ok(stripAnsi(styledTeam).includes("[planner]"));
+
+  // 3. LiveView tracks Master thinking -> collapsed summary & Dev Team working -> done
+  const live = new LiveView({ enabled: false });
+  live.syncTeamMembers(snap.team);
+  live.handleEvent({
+    protocolVersion: "1.0",
+    eventId: "e1",
+    sessionId: snap.sessionId,
+    seq: 1,
+    masterEpoch: 1,
+    type: "turn.started",
+    actor: "codex",
+    timestamp: new Date().toISOString(),
+    payload: { masterProvider: "codex" },
+  });
+  live.handleEvent({
+    protocolVersion: "1.0",
+    eventId: "e2",
+    sessionId: snap.sessionId,
+    seq: 1,
+    masterEpoch: 1,
+    type: "turn.thinking",
+    actor: "codex",
+    timestamp: new Date().toISOString(),
+    payload: { text: "Analyzing architecture" },
+  });
+  const thinkingFrame = stripAnsi(live.buildFrameLines(88).join("\n"));
+  assert.ok(thinkingFrame.includes("Thinking"));
+  assert.ok(thinkingFrame.includes("Analyzing architecture"));
+
+  live.handleEvent({
+    protocolVersion: "1.0",
+    eventId: "e3",
+    sessionId: snap.sessionId,
+    seq: 2,
+    masterEpoch: 1,
+    type: "agent.started",
+    actor: "codex#1",
+    timestamp: new Date().toISOString(),
+    payload: { instanceId: "codex#1", provider: "codex", role: "planner", phase: "planning", detail: "Build DAG" },
+  });
+  const workingFrame = stripAnsi(live.buildFrameLines(88).join("\n"));
+  assert.ok(workingFrame.includes("Dev Team"));
+  assert.ok(workingFrame.includes("working"));
+  assert.ok(workingFrame.includes("1 working"));
+
+  live.handleEvent({
+    protocolVersion: "1.0",
+    eventId: "e4",
+    sessionId: snap.sessionId,
+    seq: 3,
+    masterEpoch: 1,
+    type: "agent.completed",
+    actor: "codex#1",
+    timestamp: new Date().toISOString(),
+    payload: { instanceId: "codex#1", provider: "codex", role: "planner", phase: "planning", durationMs: 1200 },
+  });
+  const doneFrame = stripAnsi(live.buildFrameLines(88).join("\n"));
+  assert.ok(doneFrame.includes("done"));
+  assert.ok(doneFrame.includes("1/2 done"));
+
+  // 4. Terminal backend auto-detection and watch shell command quoting
+  assert.equal(detectTerminalBackend({ TMUX: "/tmp/tmux-1000/default,123,0" }, "darwin"), "tmux");
+  assert.equal(detectTerminalBackend({ KYNRO_TERMINAL: "off", TMUX: "1" }, "darwin"), "off");
+  assert.equal(detectTerminalBackend({ TERM_PROGRAM: "iTerm.app" }, "darwin"), "iterm");
+  const cmd = buildWatchShellCommand({
+    nodePath: "/usr/bin/node",
+    binPath: "/app/bin.js",
+    socketPath: "/tmp/s.sock",
+    tokenFile: "/tmp/s.sock.token",
+    instanceId: "codex#1",
+    provider: "codex",
+    role: "planner",
+  });
+  assert.ok(cmd.includes("watch --socket '/tmp/s.sock'"));
+  assert.ok(cmd.includes("--agent 'codex#1'"));
+  assert.ok(cmd.includes("--role 'planner'"));
 });

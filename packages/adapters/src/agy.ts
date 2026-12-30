@@ -245,15 +245,45 @@ export class AgyAdapter implements AgentAdapter {
     let responseText = "";
     const unsubscribe = this.channel.onEvent((msg) => {
       const params = msg.params as
-        | { sessionId?: string; update?: { sessionUpdate?: string; content?: { text?: string } } }
+        | {
+            sessionId?: string;
+            update?: {
+              sessionUpdate?: string;
+              content?: { text?: string };
+              title?: string;
+              status?: string;
+              kind?: string;
+            };
+          }
         | undefined;
       if (params?.sessionId !== sessionId) return;
-      if (params.update?.sessionUpdate === "agent_message_chunk") {
-        const chunk = params.update.content?.text ?? "";
+      const update = params.update;
+      if (!update) return;
+      if (update.sessionUpdate === "agent_thought_chunk") {
+        const chunk = update.content?.text ?? "";
+        if (chunk) {
+          onEvent?.({ type: "thinking", text: chunk });
+        }
+      } else if (update.sessionUpdate === "agent_message_chunk") {
+        const chunk = update.content?.text ?? "";
         if (chunk) {
           responseText += chunk;
           onEvent?.({ type: "delta", text: chunk });
         }
+      } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+        const tool = update.kind ?? update.title ?? "tool";
+        const status =
+          update.status === "completed" || update.status === "failed" || update.status === "running"
+            ? update.status
+            : "started";
+        onEvent?.({
+          type: "tool_status",
+          tool,
+          status,
+          ...(update.title ? { detail: update.title } : {}),
+        });
+      } else if (update.sessionUpdate === "plan" && update.title) {
+        onEvent?.({ type: "notice", message: update.title });
       }
     });
 
