@@ -329,7 +329,7 @@ Member 1: which agent and model?
 
 想自己組隊，就先選模型，再選角色：
 
-![為第二位成員選擇角色](images/choose-role.png)
+![為第二位成員選擇角色](images/zh-TW/choose-role.png)
 
 | 角色 | 做什麼 |
 | --- | --- |
@@ -359,7 +359,7 @@ Member 1: which agent and model?
 
 Master 會分析你的要求。如果有重要的事情不清楚，它會問你，並把建議的答案排在第一：
 
-![Master 詢問頁面的日期從哪裏來，並附上建議答案](images/questions.png)
+![Master 詢問頁面的日期從哪裏來，並附上建議答案](images/zh-TW/questions.png)
 
 按 `Enter` 採用建議，按數字選其他答案，或直接打字說出你自己的答案。比較小的事情由 Master 自行決定，並列在匯報中。
 
@@ -377,7 +377,7 @@ Master 會分析你的要求。如果有重要的事情不清楚，它會問你�
 
 #### 步驟 4：看匯報
 
-![匯報：總結、檔案、測試和審查者](images/done.png)
+![匯報：總結、檔案、測試和審查者](images/zh-TW/done.png)
 
 匯報會列出做了什麼、怎樣執行、改了哪些檔案、由誰審查，以及 Master 沒有問你而自行決定的事情。**想修改？** 直接說就可以，不用先 commit，也不用重新開始。
 

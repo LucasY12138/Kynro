@@ -18,6 +18,7 @@
     "apps/cli/dist/bin.js",
     "apps/cli/dist/daemon.js",
     "README.md",
+    "README.zh-TW.md",
     "LICENSE",
     "SECURITY.md",
     "THIRD_PARTY_NOTICES.md",

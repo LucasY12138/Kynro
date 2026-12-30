@@ -1,5 +1,7 @@
 # Kynro
 
+**English** | [繁體中文](README.zh-TW.md)
+
 [![Node.js >= 24.12](https://img.shields.io/badge/node-%3E%3D24.12-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Runtime Dependencies: 0](https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg)](THIRD_PARTY_NOTICES.md)
@@ -50,6 +52,12 @@ Four models from two providers build a countdown page together. These are screen
 ![A Kynro team at work: the designer and the implementer run in parallel after the planner has finished](docs/images/team-parallel.png)
 
 ![The reviewer checks a task that passed its tests](docs/images/review.png)
+
+**Want to see what each member is doing?** On macOS, `kynro --monitors` gives every member a terminal window of its own, each with a different job.
+
+![Below the main window, four terminal windows: the planner plans, the designer designs, the implementer codes, the reviewer reviews](docs/images/team-windows.png)
+
+*The content of each window comes from the real monitor program. The window frames and their arrangement are drawn for this picture.*
 
 **5. You get a report.** It says what was built, how to run it, and what the team decided without asking. Committing stays up to you.
 
@@ -271,6 +279,7 @@ kynro --session <sessionId>
 | `kynro --provider <name>` | Choose initial Master provider (`codex`, `agy`, `claude`) |
 | `kynro --session <id>` | Attach to or resume an existing session ID |
 | `kynro --no-alt-screen` | Run inline and keep output in the terminal scrollback |
+| `kynro --monitors` | Open a live monitor for each team member (macOS or tmux) |
 
 ### Interactive Slash Commands
 
