@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentAdapter, AdapterRegistry } from "@kynro/adapters";
 import { randomUUID } from "node:crypto";
-import { implementers, memberDuties, memberMode, NO_IMPLEMENTER, type MasterReply, type SessionEventType, type TaskDetail, type TaskNode } from "@kynro/protocol";
+import { answersText, implementers, memberDuties, memberMode, NO_IMPLEMENTER, questionsText, type MasterReply, type SessionEventType, type TaskDetail, type TaskNode, type TeamQuestion } from "@kynro/protocol";
 import { PolicyEngine } from "@kynro/policy";
 import type { SessionStore } from "@kynro/store";
 import { containsCredential, redactCredentials } from "@kynro/store";
@@ -53,6 +53,8 @@ const MAX_LISTED_FILES = 500;
 /** The Master takes part in team work without being a member of the team. */
 const MASTER = "master";
 const MAX_CONVERSATION = 10;
+/** Times the Master may ask about one request before it has to decide by itself. */
+const MAX_QUESTION_ROUNDS = 2;
 /** Files that need no tests of their own, such as a designer's. */
 const DESIGN_FILE = /\.(md|css|svg|html)$/i;
 
@@ -60,12 +62,18 @@ const MASTER_INSTRUCTIONS = [
   "You are the Master of a team of agents. The user talks only to you, and you hand the work to the team. You never write code or change files yourself.",
   "The current directory is a copy of the project. Read what you need to understand the request, but do not change anything.",
   "",
-  'Return only JSON, either {"action": "answer", "message": "..."} or {"action": "delegate", "message": "...", "goal": "..."}.',
-  "answer: for questions, and for requests so unclear that the result would depend on a guess; then ask one short question.",
+  "Return only JSON, one of:",
+  '{"action": "answer", "message": "..."}',
+  '{"action": "ask", "message": "...", "questions": [{"question": "...", "options": [{"label": "...", "description": "..."}]}]}',
+  '{"action": "delegate", "message": "...", "goal": "...", "assumptions": ["..."]}',
+  "answer: for questions and conversation that change no files.",
   "delegate: for everything that creates or changes files. A plan is made from goal, and the user approves it before any task runs.",
+  "ask: before delegating, and only when a decision is missing that the project and conversation do not settle, that leads to a materially different result, and that is hard to change later. Which database a new chat app should use is such a decision; names, colors and libraries that are easy to swap are not. Ask everything at once: 1 to 3 questions with 2 to 4 distinct options each. Put the option you recommend first, and say why in at most 15 words of description.",
+  "assumptions: short notes on what you decided yourself and the user may want to know. Leave it out when there is nothing worth saying.",
   "goal: a complete brief for the planner, who sees neither this conversation nor the user's words: what the user wants, constraints, earlier decisions, and which roles should do which part. Do not invent requirements.",
   "A new plan replaces every task that is not verified. When the user wants to change unfinished tasks, describe the whole goal again with the change.",
-  "message: a short reply to the user in the user's language. When delegating, say who will do what.",
+  "message: a short reply to the user. When delegating, say who will do what.",
+  "Write message, questions, options and assumptions in the user's language.",
   "You cannot start or review tasks. The user does that from the menu, or with /tasks.",
 ].join("\n");
 
@@ -91,6 +99,7 @@ export class TeamExecution {
   private readonly scope = new AsyncLocalStorage<AbortSignal>();
 
   private readonly conversation: Array<{ user: string; master: string }> = [];
+  private questionRounds = 0;
   /** Why the last attempt at a task ended before it had a result to test. */
   private readonly errors = new Map<string, string>();
 
@@ -430,12 +439,19 @@ export class TeamExecution {
       plan: this.currentPlan(),
       tasks: this.planner.listTasks().map(({ id, title, status, ownerInstanceId }) => ({ id, title, status, ownerInstanceId })),
     };
+    const decide = this.questionRounds >= MAX_QUESTION_ROUNDS
+      ? "\nThe user has answered enough questions. Do not ask again: choose the best option yourself, delegate, and name the choice in assumptions."
+      : "";
     const response = await this.withProjectCopy((copy) =>
-      this.ask(MASTER, `${MASTER_INSTRUCTIONS}\n${JSON.stringify(input)}`, { phase: "coordinating", detail: message }, copy),
+      this.ask(MASTER, `${MASTER_INSTRUCTIONS}${decide}\n${JSON.stringify(input)}`, { phase: "coordinating", detail: message }, copy),
     );
     const reply = readMasterReply(response);
-    this.conversation.push({ user: message, master: reply.message });
+    const { questions } = reply;
+    this.conversation.push({ user: message, master: [reply.message, questions && questionsText(questions)].filter(Boolean).join("\n") });
     this.conversation.splice(0, this.conversation.length - MAX_CONVERSATION);
+    this.questionRounds = questions ? this.questionRounds + 1 : 0;
+    // It was told to decide and asked all the same, so its own recommendations decide.
+    if (questions && this.questionRounds === MAX_QUESTION_ROUNDS + 1) return this.instruct(answersText(questions));
     return reply;
   }
 
@@ -798,6 +814,22 @@ function readTasks(raw: unknown, owners: readonly string[]): ProposedTask[] {
   });
 }
 
+/** Keeps the questions that offer a real choice, in the size a menu can show. */
+function readQuestions(raw: unknown): TeamQuestion[] {
+  const line = (value: unknown, max: number) =>
+    typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "";
+  return (Array.isArray(raw) ? raw : []).slice(0, 3).flatMap((item) => {
+    const question = line(item?.question, 300);
+    const options = (Array.isArray(item?.options) ? item.options : []).slice(0, 4).flatMap((option: unknown) => {
+      const { label, description } = (typeof option === "string" ? { label: option } : option ?? {}) as Record<string, unknown>;
+      const text = line(label, 80);
+      const why = line(description, 200);
+      return text ? [{ label: text, ...(why ? { description: why } : {}) }] : [];
+    });
+    return question && options.length > 1 ? [{ question, options }] : [];
+  });
+}
+
 function readMasterReply(text: string): MasterReply {
   let reply: Record<string, unknown>;
   try {
@@ -808,6 +840,13 @@ function readMasterReply(text: string): MasterReply {
   }
   const read = (value: unknown) => (typeof value === "string" ? value.trim() : "");
   const [message, goal] = [read(reply.message), read(reply.goal)];
-  if (reply.action === "delegate" && goal) return { message, goal };
+  if (reply.action === "delegate" && goal) {
+    const assumptions = (Array.isArray(reply.assumptions) ? reply.assumptions : []).map(read).filter(Boolean);
+    return { message, goal, ...(assumptions.length > 0 ? { assumptions } : {}) };
+  }
+  if (reply.action === "ask") {
+    const questions = readQuestions(reply.questions);
+    if (questions.length > 0) return { message, goal: null, questions };
+  }
   return { message: message || text, goal: null };
 }

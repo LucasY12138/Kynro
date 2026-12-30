@@ -24,6 +24,8 @@ export interface PickerSpec<T> {
   create?: (text: string) => PickerOption<T> | null;
   /** Tab swaps the menu for another version of itself, keeping the place in the list. */
   tab?: { label: string; spec: () => PickerSpec<T> };
+  /** What typing does in a list without a filter. Otherwise the text goes to the prompt. */
+  onType?: (text: string) => T;
   /** What Esc does, for the key hint. */
   escLabel?: string;
 }
@@ -84,6 +86,7 @@ export class Picker<T> {
         const option = this.shown[Number(event.text) - 1];
         return option ? this.choose(option) : { type: "none" };
       }
+      if (this.spec.onType && !event.text.startsWith("/")) return { type: "picked", value: this.spec.onType(event.text) };
       return { type: "typed", text: event.text };
     }
     const count = this.shown.length;
@@ -124,7 +127,8 @@ export class Picker<T> {
     const { title, note, filter } = this.spec;
     const options = this.shown;
     const inner = Math.max(4, width - 4);
-    const head = [style.bold(title)];
+    const titles = wrapVisible(oneLine(title), inner);
+    const head = titles.slice(0, Math.max(1, maxRows - 8)).map(style.bold);
     if (filter) head.push(this.query ? `${style.muted("Filter:")} ${this.query}` : style.muted(typeof filter === "string" ? filter : "Type to filter"));
     const stacked = this.spec.stacked || (width < 66 && options.some((o) => o.description || o.disabled));
     const stride = stacked && maxRows - 2 - head.length >= 2 ? 2 : 1;

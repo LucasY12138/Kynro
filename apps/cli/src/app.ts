@@ -9,6 +9,7 @@ import {
   parseCliInput,
   parseDevArgs,
   parseProviderModelTarget,
+  questionsText,
   type MasterReply,
   type RoleInfo,
   type ModelInfo,
@@ -18,6 +19,7 @@ import {
   type TaskDetail,
   type TaskNode,
   type TeamMember,
+  type TeamQuestion,
   type TurnSummary,
   type UsageReading,
   type WorkerMethod,
@@ -91,6 +93,8 @@ export interface CommandResult {
   summary?: TurnSummary;
   /** Goal the Master passed on for planning. */
   goal?: string;
+  /** What the Master needs to know first. Full-screen mode asks with menus. */
+  questions?: TeamQuestion[];
   failed?: boolean;
 }
 
@@ -256,7 +260,17 @@ export class KynroCli {
     } finally {
       this.liveView.finishCommand();
     }
-    const said = this.styled ? renderMarkdown(reply.message, columns).join("\n") : `[master] ${reply.message}`;
+    const text = [
+      reply.message,
+      ...(reply.assumptions ? [["Assumptions:", ...reply.assumptions.map((a) => `- ${a}`)].join("\n")] : []),
+    ].filter(Boolean).join("\n\n");
+    const said = this.styled ? renderMarkdown(text, columns).join("\n") : `[master] ${text}`;
+    if (reply.questions) {
+      const { questions } = reply;
+      if (this.onMasterReply) return { output: reply.message && said, questions };
+      const asked = `${questionsText(questions)}\nAnswer in your own words, or with letters such as ${questions.map((_, i) => `${i + 1}a`).join(" ")}.`;
+      return { output: reply.message ? `${said}\n${asked}` : asked, questions };
+    }
     if (!reply.goal) return { output: said };
     const { goal } = reply;
     // Shown now, because planning can take minutes.

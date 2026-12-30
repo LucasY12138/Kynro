@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseCliInput, type ApprovalRecord, type ModelInfo, type ProviderId, type SessionEvent, type TaskNode, type TurnSummary, type UsageReading } from "@kynro/protocol";
+import { answersText, parseCliInput, type ApprovalRecord, type ModelInfo, type ProviderId, type SessionEvent, type TaskNode, type TeamQuestion, type TurnSummary, type UsageReading } from "@kynro/protocol";
 import type { ProbeResult } from "@kynro/adapters";
 import { agentStatus, approvalPicker, connectionPicker, sessionPicker, welcomeLines } from "./navigation.js";
 import type { KynroCli } from "../app.js";
@@ -13,7 +13,7 @@ import { Picker } from "./picker.js";
 import { Screen, type Frame, type ScreenOptions } from "./screen.js";
 import { formatDuration, oneLine, providerColor, sanitizeTerminalText, style, truncateVisible, visibleWidth } from "./theme.js";
 import {
-  addMemberPicker, assigneePicker, changeModelPicker, goalAsk, memberRolePicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, reviewerPicker, rolesPicker,
+  addMemberPicker, assigneePicker, changeModelPicker, goalAsk, memberRolePicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, questionPicker, reviewerPicker, rolesPicker,
   type GuideAction, type GuidePicker, type GuideStep,
 } from "./team-guide.js";
 import { Transcript } from "./transcript.js";
@@ -62,6 +62,8 @@ export class FullscreenApp {
   private ask: Ask | null = null;
   private tasks: TaskNode[] = [];
   private step: GuideStep | null = null;
+  /** What the Master asked, and the answers so far. */
+  private questions: { list: readonly TeamQuestion[]; answers: readonly string[] } | null = null;
   /** Goal of the current plan, so that a change request can build on it. */
   private goal: string | null = null;
   /** Response text streamed so far in the current turn. */
@@ -125,6 +127,7 @@ export class FullscreenApp {
     this.picker = null;
     this.ask = null;
     this.goal = null;
+    this.questions = null;
     this.tasks = [];
     this.step = null;
     this.agents = new AgentBar();
@@ -283,7 +286,7 @@ export class FullscreenApp {
   private async dispatch(input: string): Promise<unknown> {
     const { ask } = this;
     this.ask = null;
-    if (ask && !input.startsWith("/")) return this.submit(ask.commands(input));
+    if (ask && !input.startsWith("/")) return this.perform(ask.then(input));
 
     const command = parseCliInput(input);
     const team = this.cli.snapshot?.team ?? [];
@@ -352,11 +355,13 @@ export class FullscreenApp {
     let exit = false;
     let ok = true;
     let delegated: string | null = null;
+    let questions: TeamQuestion[] | null = null;
     for (const input of inputs) {
       const result = await this.execute(input);
       exit = result.exit;
       ok = result.ok;
       delegated = result.goal;
+      questions = result.questions;
       if (exit || this.cancelling || (!ok && !opts.keepGoing)) break;
     }
     const cancelled = this.cancelling;
@@ -380,8 +385,10 @@ export class FullscreenApp {
     if (TEAM_COMMANDS.has(last.kind) || toMaster) {
       const goal = delegated ?? /^\/plan\s+--auto\s+([\s\S]+)/.exec(inputs.at(-1)!)?.[1] ?? null;
       if (goal && ok) this.goal = goal;
+      // Questions stay open until the Master has read a message, so a failure or an interrupt loses no answers.
+      if (goal || (toMaster && ok)) this.questions = questions && { list: questions, answers: [] };
       // A menu after every answer would interrupt a conversation with the Master.
-      if (cancelled || (toMaster && !delegated)) await this.refreshStep().catch(() => {});
+      if (cancelled || (toMaster && !delegated && !questions)) await this.refreshStep().catch(() => {});
       else if (goal && !ok) this.offer(planFailedPicker(goal));
       else await this.guide(true).catch(() => {});
     }
@@ -389,7 +396,7 @@ export class FullscreenApp {
     return ok && !cancelled;
   }
 
-  private async execute(input: string): Promise<{ ok: boolean; exit: boolean; goal: string | null }> {
+  private async execute(input: string): Promise<{ ok: boolean; exit: boolean; goal: string | null; questions: TeamQuestion[] | null }> {
     const sessionBefore = this.cli.sessionId;
     this.streamed = "";
     this.transcript.add("user", input);
@@ -397,14 +404,16 @@ export class FullscreenApp {
     let exit = false;
     let ok = true;
     let goal: string | null = null;
+    let questions: TeamQuestion[] | null = null;
     try {
       const result = await this.cli.executeInput(input, this.contentWidth());
       exit = result.shouldExit ?? false;
       ok = !result.output.startsWith("[ERR]") && !result.failed;
       goal = result.goal ?? null;
+      questions = result.questions ?? null;
       if (this.cli.sessionId !== sessionBefore) {
         this.showSession();
-        return { ok, exit, goal };
+        return { ok, exit, goal, questions };
       }
       if (result.summary) {
         this.settleResponse(result.summary);
@@ -426,14 +435,21 @@ export class FullscreenApp {
         }
       }
     }
-    return { ok, exit, goal };
+    return { ok, exit, goal, questions };
   }
 
   // ---- Menus -----------------------------------------------------------------------------
 
   private async refreshStep(): Promise<void> {
     this.tasks = await this.cli.tasks();
-    this.step = nextStep(this.cli.snapshot?.team ?? [], this.tasks, this.goal);
+    const { questions } = this;
+    this.step = questions
+      ? {
+          hint: questions.list.length === 1 ? "answer the question" : `answer ${questions.list.length} questions`,
+          command: "",
+          picker: questionPicker(questions.list, questions.answers),
+        }
+      : nextStep(this.cli.snapshot?.team ?? [], this.tasks, this.goal);
   }
 
   /** Offers the next team step. `automatic` is set when the user did not ask for it. */
@@ -541,6 +557,12 @@ export class FullscreenApp {
         this.ask = action;
         if (action.initial) this.composer.setText(action.initial);
         return;
+      case "answer": {
+        const { questions, answers } = action;
+        if (answers.length === questions.length) return void (await this.submit([answersText(questions, answers)]));
+        this.questions = { list: questions, answers };
+        return this.open(questionPicker(questions, answers), answers.map((_, i) => questionPicker(questions, answers.slice(0, i))));
+      }
       case "pick":
         return this.open(action.picker, back);
       case "diff":

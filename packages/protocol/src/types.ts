@@ -51,10 +51,20 @@ export interface RoleInfo {
 }
 
 /** The Master's reply to a request made to the team. */
+export interface TeamQuestion {
+  question: string;
+  /** Two to four choices. The first one is recommended. */
+  options: Array<{ label: string; description?: string }>;
+}
+
 export interface MasterReply {
   message: string;
-  /** Brief for the planner, or null when the Master only answered. */
+  /** A brief for the planner, when the request changes files. */
   goal: string | null;
+  /** Decisions only the user can make. The work waits for the answers. */
+  questions?: TeamQuestion[];
+  /** What the Master decided without asking. */
+  assumptions?: string[];
 }
 
 export type TaskStatus =

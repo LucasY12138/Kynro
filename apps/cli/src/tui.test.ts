@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AgentBar, canUseAltScreen, CommandMenu, Composer, drawBox, KeyParser, PromptHistory, renderApprovalCard,
-  nextStep, Picker, pickReviewer, reviewCommands, addMemberPicker, memberRolePicker, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
+  nextStep, Picker, pickReviewer, questionPicker, reviewCommands, addMemberPicker, memberRolePicker, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
   type GuideAction, type InputEvent,
 } from "./index.js";
 import { agentStatus, welcomeLines } from "./tui/navigation.js";
@@ -330,6 +330,31 @@ test("a team is put together member by member, or started from a template", () =
   const blind = memberRolePicker([], { provider: "claude" }, roles, false);
   assert.equal(blind.tab, undefined);
   assert.match(blind.options.find((o) => o.label === "planner")!.disabled!, /cannot read the project/);
+});
+
+test("questions show the recommendation first and accept any answer", () => {
+  const questions = [
+    { question: "Which database?", options: [{ label: "SQLite", description: "No server" }, { label: "PostgreSQL" }] },
+    { question: "Who can sign in?", options: [{ label: "Anyone" }, { label: "Invited people" }] },
+  ];
+  const picker = new Picker(questionPicker(questions));
+  assert.equal(picker.spec.note, "Question 1 of 2");
+  assert.deepEqual(picker.spec.options.map((o) => [o.label, o.description]), [
+    ["SQLite", "Recommended · No server"], ["PostgreSQL", ""], ["Type my own answer", undefined],
+    ["Use the recommended answers", "For all 2 questions that are left"],
+  ]);
+  const answers = (result: ReturnType<typeof picker.onInput>) =>
+    (result as { value: Extract<GuideAction, { type: "answer" }> }).value.answers;
+  assert.deepEqual(answers(picker.onInput({ type: "text", text: "2" })), ["PostgreSQL"]);
+  assert.deepEqual(answers(picker.onInput({ type: "text", text: "4" })), ["SQLite", "Anyone"]);
+  // Typing starts an answer in the user's own words, but a command stays a command.
+  const typed = picker.onInput({ type: "text", text: "M" }) as { value: Extract<GuideAction, { type: "ask" }> };
+  assert.equal(typed.value.initial, "M");
+  assert.deepEqual(typed.value.then("MySQL"), { type: "answer", questions, answers: ["MySQL"] });
+  assert.equal(picker.onInput({ type: "text", text: "/" }).type, "typed");
+  const last = questionPicker(questions, ["MySQL"]);
+  assert.equal(last.title, "Who can sign in?");
+  assert.equal(last.options.length, 3, "one question left needs no shortcut");
 });
 
 test("reviewers review first", () => {

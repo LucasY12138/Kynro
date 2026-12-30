@@ -18,6 +18,11 @@ function teamReply(prompt) {
   if (input.message) {
     reply = input.message.includes("hello")
       ? { action: "answer", message: "Hello from the Master" }
+      : input.message.includes("chat app")
+        ? { action: "ask", message: "Two things to settle first.", questions: [
+            { question: "Which database should it use?", options: [{ label: "SQLite", description: "No server to run" }, "PostgreSQL"] },
+            { question: "Who can sign in?", options: ["Anyone", "Invited people"] },
+          ] }
       : { action: "delegate", message: "The planner starts now", goal: `Goal: ${input.message}` };
   } else if (input.goal) {
     const split = input.goal.includes("merge") ? ["c"] : ["a", "b"];

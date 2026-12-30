@@ -1,5 +1,5 @@
 import { implementers, memberMode, parseRole, ROLE_MODES, roleNameProblem } from "@kynro/protocol";
-import type { MemberMode, ModelInfo, RoleInfo, RoleMode, SessionSnapshot, TaskNode, TeamMember } from "@kynro/protocol";
+import type { MemberMode, ModelInfo, RoleInfo, RoleMode, SessionSnapshot, TaskNode, TeamMember, TeamQuestion } from "@kynro/protocol";
 import type { ProbeResult } from "@kynro/adapters";
 import { agentStatus } from "./navigation.js";
 import type { PickerOption, PickerSpec } from "./picker.js";
@@ -7,8 +7,10 @@ import type { PickerOption, PickerSpec } from "./picker.js";
 /** What choosing an option does. The full-screen app carries these out. */
 export type GuideAction =
   | { type: "commands"; commands: readonly string[]; keepGoing?: boolean; then?: GuideAction }
-  /** Ask for text in the prompt, then run the commands built from it. */
-  | { type: "ask"; title: string; placeholder: string; initial?: string; commands: (text: string) => string[] }
+  /** Ask for text in the prompt, then carry out the action built from it. */
+  | { type: "ask"; title: string; placeholder: string; initial?: string; then: (text: string) => GuideAction }
+  /** Ask the next of the Master's questions, or send the answers when there is one for each. */
+  | { type: "answer"; questions: readonly TeamQuestion[]; answers: readonly string[] }
   | { type: "pick"; picker: PickerSpec<GuideAction> }
   | { type: "diff"; taskIds: string[] }
   | { type: "team" }
@@ -50,6 +52,7 @@ export interface GuideStep {
 /** Reviews allowed per task before it must be planned again; see `verifyCrossReview`. */
 const MAX_REVIEW_ROUNDS = 2;
 
+const run = (...commands: string[]): GuideAction => ({ type: "commands", commands });
 const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
 export const LATER: PickerOption<GuideAction> = {
@@ -90,7 +93,40 @@ export function goalAsk(goal = ""): Extract<GuideAction, { type: "ask" }> {
     title: goal ? "Edit the goal" : "What should the Master have the team do?",
     placeholder: "Describe the goal and how to test it",
     ...(goal ? { initial: goal } : {}),
-    commands: (text) => [text],
+    then: (text) => run(text),
+  };
+}
+
+/** One of the Master's questions, with its recommendation first. */
+export function questionPicker(questions: readonly TeamQuestion[], answers: readonly string[] = []): GuidePicker {
+  const { question, options } = questions[answers.length]!;
+  const left = questions.length - answers.length;
+  const answer = (text: string): GuideAction => ({ type: "answer", questions, answers: [...answers, text] });
+  const own = (initial?: string): GuideAction => ({
+    type: "ask", title: question, placeholder: "Type your answer", ...(initial ? { initial } : {}), then: answer,
+  });
+  return {
+    title: question,
+    note: questions.length > 1 ? `Question ${answers.length + 1} of ${questions.length}` : "The Master needs this to start",
+    escLabel: answers.length > 0 ? "back" : "later",
+    onType: own,
+    options: [
+      ...options.map(({ label, description }, i) => ({
+        label,
+        description: [i === 0 ? "Recommended" : "", description].filter(Boolean).join(" · "),
+        value: answer(label),
+      })),
+      { label: "Type my own answer", value: own() },
+      ...(left > 1
+        ? [{
+            label: "Use the recommended answers",
+            description: `For all ${left} questions that are left`,
+            value: {
+              type: "answer" as const, questions, answers: questions.map((q, i) => answers[i] ?? q.options[0]!.label),
+            },
+          }]
+        : []),
+    ],
   };
 }
 
@@ -100,7 +136,7 @@ function changePlanAsk(goal: string | null): Extract<GuideAction, { type: "ask" 
     type: "ask",
     title: "What should change in the plan?",
     placeholder: "For example: merge the last two tasks, and handle empty input",
-    commands: (text) => [`/plan --auto ${goal}\nChanges requested to the previous plan: ${text}`],
+    then: (text) => run(`/plan --auto ${goal}\nChanges requested to the previous plan: ${text}`),
   };
 }
 
@@ -158,10 +194,10 @@ function feedbackAsk(task: TaskNode): GuideAction {
     type: "ask",
     title: `What should ${task.ownerInstanceId} do differently in ${task.id}?`,
     placeholder: "Your feedback is sent to the author, then the task runs again",
-    commands: (text) => [
+    then: (text) => run(
       `/chat ${task.ownerInstanceId} Feedback on task ${task.id}: ${text}`,
       `/run ${task.id}`,
-    ],
+    ),
   };
 }
 
@@ -339,7 +375,7 @@ export function nextStep(
     // A task written by hand has no files yet, and `/run --ready` refuses to guess them.
     const bare = ready.find((t) => t.claimedPaths.length === 0);
     const unowned = ready.find((t) => !team.some((m) => m.instanceId === t.ownerInstanceId));
-    const run: PickerOption<GuideAction> = unowned
+    const start: PickerOption<GuideAction> = unowned
       ? {
           label: `Assign ${unowned.id}`,
           description: "It has no owner on this team",
@@ -353,7 +389,7 @@ export function nextStep(
               type: "ask",
               title: `Which files may ${bare.id} change?`,
               placeholder: "Separate with spaces, such as src/cart.mjs src/cart.test.mjs",
-              commands: (text) => [`/run ${bare.id} ${text}`],
+              then: (text) => run(`/run ${bare.id} ${text}`),
             },
           }
         : {
@@ -370,7 +406,7 @@ export function nextStep(
           : `The plan has ${plural(tasks.length, "task")}. Run it?`,
         note: "Work runs in isolated copies. Review before applying to your files.",
         options: [
-          run,
+          start,
           view,
           change,
           ...(able.length > 1
@@ -630,10 +666,10 @@ export function rolesPicker(roles: readonly RoleInfo[]): GuidePicker {
     title: role ? `What should the ${role.role} do?` : "Name the role, then say what it does",
     placeholder: role ? "" : "security: Look for injection, leaked secrets and unsafe input",
     ...(role?.instructions ? { initial: role.instructions } : {}),
-    commands: (text) => {
-      if (role) return [`/role add ${role.role} ${mode} ${text}`];
+    then: (text) => {
+      if (role) return run(`/role add ${role.role} ${mode} ${text}`);
       const [, name = "", instructions = ""] = /^\s*([^\s:：]+)[\s:：]*([\s\S]*)$/.exec(text) ?? [];
-      return [`/role add ${name} ${mode} ${instructions}`];
+      return run(`/role add ${name} ${mode} ${instructions}`);
     },
   });
   const modes = (role?: RoleInfo): GuidePicker => ({

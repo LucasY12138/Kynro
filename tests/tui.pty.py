@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
         s.expect(b"Describe a task")
         assert s.out.index(ENTER) < s.out.index(b"KYNRO")
         s.expect(b"64% left")
-        if scenario in ("team", "plan"):
+        if scenario in ("team", "plan", "questions"):
             git = lambda *a: subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], check=True, capture_output=True)
             git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "x")
             s.send(b"/quit\r"); s.finish(); s = Session(root); s.expect(b"64% left")  # reopen as a Git project
@@ -210,6 +210,19 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             choose(b"hello there", b"hello there")
             mark = s.send(b"\r"); s.expect(b"Hello from the Master", mark)
             mark = s.send(b"/solo hello\r"); s.expect(b"DONE", mark)
+            s.send(b"/quit\r"); assert s.finish() == 0
+        elif scenario == "questions":
+            mark = s.send(b"/dev codex:planner agy:implementer codex:reviewer\r"); s.expect(b"What should the Master have the team do?", mark)
+            mark = choose(b"build a chat app\r", b"Which database should it use?")
+            s.expect("Recommended · No server to run".encode(), mark); s.expect(b"Question 1 of 2", mark)
+            # Questions wait: Esc closes them and /tasks brings them back.
+            choose(b"\x1b", b"next: answer 2 questions"); choose(b"/tasks\r", b"Which database should it use?")
+            choose(b"2", b"Who can sign in?"); choose(b"\x1b", b"Which database should it use?")
+            # Typing starts an answer in the user's own words.
+            choose(b"MySQL", b"MySQL"); choose(b"\r", b"Who can sign in?")
+            mark = choose(b"1", b"The plan has 2 tasks. Run it?")
+            s.expect("Which database should it use? → MySQL".encode(), mark); s.expect("Who can sign in? → Anyone".encode(), mark)
+            choose(b"\x1b", b"next: run 2 tasks")
             s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "roles":
             # A role made here can be given to a member of a team built role by role.
