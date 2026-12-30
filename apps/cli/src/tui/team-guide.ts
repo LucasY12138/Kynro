@@ -73,7 +73,7 @@ export function goalAsk(goal = ""): Extract<GuideAction, { type: "ask" }> {
   return {
     type: "ask",
     title: goal ? "Edit the goal" : "What should the Master have the team do?",
-    placeholder: "Describe the goal and how to test it",
+    placeholder: "Say what to build or change, in your own words",
     ...(goal ? { initial: goal } : {}),
     then: (text) => run(text),
   };
@@ -412,27 +412,30 @@ export function nextStep(
   return null;
 }
 
+/** Plans a goal and, unless the user confirms plans first, carries it out. */
+const pursue = (goal: string, confirmPlan: boolean) => [`/plan --auto ${goal}`, ...(confirmPlan ? [] : ["/run --all"])];
+
 /** Offers to set up Git, which the team needs, and then carries on with `goal`. */
-export function gitPicker(goal: string | null): GuidePicker {
+export function gitPicker(goal: string | null, confirmPlan: boolean): GuidePicker {
   return {
     title: "The team needs Git to work on this project",
     note: "Kynro runs git init and makes an empty first commit. Your own files are not committed.",
     options: [
       {
         label: "Set up Git here",
-        value: run("/dev --init-git", ...(goal ? [`/plan --auto ${goal}`] : [])),
+        value: run("/dev --init-git", ...(goal ? pursue(goal, confirmPlan) : [])),
       },
       LATER,
     ],
   };
 }
 
-export function planFailedPicker(goal: string): GuidePicker {
+export function planFailedPicker(goal: string, confirmPlan: boolean): GuidePicker {
   return {
     title: "The goal could not be planned",
     note: "The reason is above. A simpler goal with exact file names often helps.",
     options: [
-      { label: "Try again", value: { type: "commands", commands: [`/plan --auto ${goal}`] } },
+      { label: "Try again", value: run(...pursue(goal, confirmPlan)) },
       { label: "Edit the goal", value: goalAsk(goal) },
       LATER,
     ],

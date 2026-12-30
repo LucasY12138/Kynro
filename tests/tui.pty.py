@@ -269,8 +269,11 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root, tempfile.TemporaryDirector
             mark = choose(b"2", b"Member 4: which agent and model?"); assert b"Saved role db-admin (review)" in s.out[mark:]
             mark = choose(b"\r", b"The team needs Git to work on this project")
             assert b"/dev codex:writer agy:backend:plan codex:db-admin" in s.out[mark:]
-            choose(b"1", b"What should the Master have the team do?")
-            assert pathlib.Path(root, ".git", "HEAD").exists()
+            # The request is not lost: once Git is set up, the team carries it out.
+            choose(b"\x1b", b"Describe a task"); choose(b"two files\r", b"The team needs Git to work on this project")
+            assert not pathlib.Path(root, ".git").exists()
+            mark = choose(b"1", "✓ Done".encode()); assert b"Run it?" not in s.out[mark:]
+            assert pathlib.Path(root, "a.mjs").exists() and pathlib.Path(root, "b.mjs").exists()
             mark = s.send(b"/team\r"); s.expect(b"Which member do you want to change?", mark)
             choose(b"2", b"Change agy#1"); choose(b"3", b"agy#1 works normally as backend")
             s.send(b"/quit\r"); assert s.finish() == 0

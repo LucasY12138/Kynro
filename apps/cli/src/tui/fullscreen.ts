@@ -26,6 +26,7 @@ const EXIT_CONFIRM_MS = 2000;
 const WHEEL_LINES = 3;
 /** Commands after which the next step is offered. */
 const TEAM_COMMANDS = new Set(["dev", "plan", "tasks", "run", "review", "assign"]);
+const plannedGoal = (input: string) => /^\/plan\s+--auto\s+([\s\S]+)/.exec(input)?.[1] ?? null;
 
 type Ask = Extract<GuideAction, { type: "ask" }>;
 
@@ -358,8 +359,10 @@ export class FullscreenApp {
     let exit = false;
     let ok = true;
     let result: Partial<CommandResult> = {};
-    for (const input of inputs) {
+    let input = "";
+    for (input of inputs) {
       ({ exit, ok, result } = await this.execute(input));
+      if (ok || result.outcome) this.goal = result.goal ?? plannedGoal(input) ?? this.goal;
       if (exit || this.cancelling || (!ok && !opts.keepGoing)) break;
     }
     const cancelled = this.cancelling;
@@ -375,22 +378,22 @@ export class FullscreenApp {
     this.nextApproval();
     this.refreshUsage(this.agents.connected);
 
-    const last = parseCliInput(inputs.at(-1)!);
+    const last = parseCliInput(input);
     if (last.kind === "connect" || last.kind === "doctor" || last.kind === "model") {
       void this.checkAgents(last.kind === "model" && ok && this.needsSetup);
     }
     const toMaster = last.kind === "prompt" && (this.cli.snapshot?.team.length ?? 0) > 0;
     const { questions, outcome } = result;
     if (TEAM_COMMANDS.has(last.kind) || toMaster || outcome) {
-      const goal = result.goal ?? /^\/plan\s+--auto\s+([\s\S]+)/.exec(inputs.at(-1)!)?.[1] ?? null;
-      if (goal && (ok || outcome)) this.goal = goal;
+      const goal = result.goal ?? plannedGoal(input);
+      const confirmPlan = this.cli.snapshot?.confirmPlan ?? false;
       // Questions stay open until the Master has read a message, so a failure or an interrupt loses no answers.
       if (goal || (toMaster && ok)) this.questions = questions ? { list: questions, answers: [] } : null;
       // After an answer or a report, the user goes on by typing. A menu would be in the way.
       const settled = outcome === "completed" || (toMaster && !result.goal && !questions);
       if (cancelled || settled) await this.refreshStep().catch(() => {});
-      else if (result.needsGit) this.offer(gitPicker(goal));
-      else if (goal && !ok && !outcome) this.offer(planFailedPicker(goal));
+      else if (result.needsGit) this.offer(gitPicker(goal, confirmPlan));
+      else if (goal && !ok && !outcome) this.offer(planFailedPicker(goal, confirmPlan));
       else await this.guide(true).catch(() => {});
     }
     this.screen.update();
