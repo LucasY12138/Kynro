@@ -7,6 +7,8 @@
 
 **Universal Multi-Agent CLI** — describe an engineering goal in one terminal and let a switchable native **Master Agent** coordinate multiple native coding CLIs (**OpenAI Codex**, **Antigravity**, and **Claude Code** *[experimental]*) with isolated Git worktrees, verifiable cross-review, policy-enforced safety boundaries, and crash-safe local state.
 
+**New to Kynro?** Follow the step-by-step beginner's tutorial: [English](docs/TUTORIAL.md) | [繁體中文](docs/TUTORIAL.zh-TW.md)
+
 ---
 
 ## Why Kynro?
