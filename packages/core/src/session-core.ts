@@ -12,7 +12,7 @@ import {
   type TurnSummary,
   type UsageReading,
 } from "@kynro/protocol";
-import { SessionStore } from "@kynro/store";
+import type { ProjectSettings, SessionStore } from "@kynro/store";
 import { PolicyEngine } from "@kynro/policy";
 import {
   buildSanitizedEnv,
@@ -35,7 +35,6 @@ export interface SessionCoreOptions {
   store: SessionStore;
   registry: AdapterRegistry;
   sessionId: string;
-  allowExperimental?: boolean;
   onEvent?: (event: SessionEvent) => void;
 }
 
@@ -59,7 +58,6 @@ export class SessionCore {
   private readonly store: SessionStore;
   private readonly registry: AdapterRegistry;
   readonly sessionId: string;
-  private allowExperimental: boolean;
   private readonly eventListeners = new Set<(event: SessionEvent) => void>();
   private activeAdapter: AgentAdapter | null = null;
   private activeProvider: ProviderId | null = null;
@@ -71,7 +69,6 @@ export class SessionCore {
     this.store = opts.store;
     this.registry = opts.registry;
     this.sessionId = opts.sessionId;
-    this.allowExperimental = opts.allowExperimental ?? false;
     if (opts.onEvent) this.eventListeners.add(opts.onEvent);
   }
 
@@ -169,20 +166,8 @@ export class SessionCore {
     return readings;
   }
 
-  updateSettings(updates: {
-    allowedProviders?: ProviderId[];
-    dataScopes?: Record<string, string[]>;
-    forbidExtraCost?: boolean;
-    allowExperimental?: boolean;
-  }): SessionSnapshot {
-    if (updates.allowExperimental !== undefined) {
-      this.allowExperimental = updates.allowExperimental;
-    }
-    return this.store.updateProjectSettings(this.sessionId, {
-      ...(updates.allowedProviders ? { allowedProviders: updates.allowedProviders } : {}),
-      ...(updates.dataScopes ? { dataScopes: updates.dataScopes } : {}),
-      ...(updates.forbidExtraCost !== undefined ? { forbidExtraCost: updates.forbidExtraCost } : {}),
-    });
+  updateSettings(updates: ProjectSettings): SessionSnapshot {
+    return this.store.updateProjectSettings(this.sessionId, updates);
   }
 
   /**
@@ -332,7 +317,7 @@ export class SessionCore {
       provider: params.provider,
       capabilities: probe.capabilities,
       usage: probe.usage,
-      allowExperimental: this.allowExperimental,
+      allowExperimental: snap.allowExperimental,
     });
 
     if (!check.ok) {
@@ -441,7 +426,7 @@ export class SessionCore {
       provider: snap.masterProvider,
       capabilities: probe.capabilities,
       usage: probe.usage,
-      allowExperimental: this.allowExperimental,
+      allowExperimental: snap.allowExperimental,
     });
     if (!check.ok) {
       throw new Error(check.reason);

@@ -329,4 +329,21 @@ export const MIGRATIONS: readonly Migration[] = [
       DROP TABLE roles;
     `,
   },
+  {
+    version: 6,
+    name: "0006_team_flow",
+    // Projects that still have the original default also get the new one.
+    upSql: `
+      ALTER TABLE team_members ADD COLUMN mode TEXT NOT NULL DEFAULT 'default';
+      ALTER TABLE projects ADD COLUMN allow_experimental INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE projects ADD COLUMN confirm_plan INTEGER NOT NULL DEFAULT 0;
+      UPDATE projects SET allowed_providers_json = '["codex","agy","claude"]'
+        WHERE allowed_providers_json = '["codex","agy"]';
+    `,
+    downSql: `
+      ALTER TABLE projects DROP COLUMN confirm_plan;
+      ALTER TABLE projects DROP COLUMN allow_experimental;
+      ALTER TABLE team_members DROP COLUMN mode;
+    `,
+  },
 ];

@@ -604,6 +604,7 @@ export class KynroCli {
         const specs: TeamMemberSpec[] = parsedSpecs.map((s) => ({
           provider: s.provider,
           ...(s.role ? { role: s.role } : {}),
+          ...(s.mode ? { mode: s.mode } : {}),
           ...(s.model ? { model: s.model } : {}),
           priority: s.priority,
         }));
@@ -680,6 +681,14 @@ export class KynroCli {
           const updated = await this.rpc<TeamMember>(client, "team.update", { instanceId, role });
           return { output: `[OK] Updated ${updated.instanceId} role -> ${updated.role}` };
         }
+        if (sub === "mode" && instanceId && role) {
+          const updated = await this.rpc<TeamMember>(client, "team.update", { instanceId, mode: role });
+          return {
+            output: updated.mode === "plan"
+              ? `[OK] ${updated.instanceId} is in Plan mode: it plans and writes no code`
+              : `[OK] ${updated.instanceId} works normally as ${updated.role}`,
+          };
+        }
         const members = await this.rpc<TeamMember[]>(client, "team.list");
         this.liveView.syncTeamMembers(members);
         return {
@@ -691,6 +700,7 @@ export class KynroCli {
             }),
             "Update model with: /team model <instanceId> <model|default>",
             "Update role with: /team role <instanceId> <role> (see /role)",
+            "Update mode with: /team mode <instanceId> <plan|default>",
           ].join("\n"),
         };
       }
@@ -971,10 +981,13 @@ export class KynroCli {
           return {
             output: [
               "Project Settings:",
-              `  allowedProviders: ${snap.allowedProviders.join(", ")}`,
-              `  forbidExtraCost:  ${snap.forbidExtraCost}`,
-              `  mode:             ${snap.mode}`,
-              `  Update with: /settings forbid-extra-cost on|off | /settings allow-experimental on|off | /settings allow-provider <name>`,
+              `  allowedProviders:  ${snap.allowedProviders.join(", ")}`,
+              `  forbidExtraCost:   ${snap.forbidExtraCost}`,
+              `  allowExperimental: ${snap.allowExperimental}`,
+              `  confirmPlan:       ${snap.confirmPlan}`,
+              `  mode:              ${snap.mode}`,
+              "  Update with: /settings forbid-extra-cost|allow-experimental|confirm-plan on|off",
+              "               /settings allow-provider <name>",
             ].join("\n"),
           };
         }
@@ -985,10 +998,16 @@ export class KynroCli {
           return { output: `[OK] forbidExtraCost = ${snap.forbidExtraCost}` };
         }
         if (key === "allow-experimental" && (value === "on" || value === "off")) {
-          await this.rpc<SessionSnapshot>(client, "settings.update", {
+          const snap = await this.rpc<SessionSnapshot>(client, "settings.update", {
             allowExperimental: value === "on",
           });
-          return { output: `[OK] allowExperimental = ${value === "on"}` };
+          return { output: `[OK] allowExperimental = ${snap.allowExperimental}` };
+        }
+        if (key === "confirm-plan" && (value === "on" || value === "off")) {
+          const snap = await this.rpc<SessionSnapshot>(client, "settings.update", { confirmPlan: value === "on" });
+          return {
+            output: `[OK] confirmPlan = ${snap.confirmPlan} (${snap.confirmPlan ? "you confirm each plan before work starts" : "the team starts as soon as a plan is ready"})`,
+          };
         }
         if (key === "allow-provider" && value) {
           const current = await this.rpc<SessionSnapshot>(client, "settings.get");

@@ -1,21 +1,21 @@
-import { AGENT_ROLES, implementers, memberMode, parseRole, ROLE_MODES } from "@kynro/protocol";
-import type { ModelInfo, RoleInfo, SessionSnapshot, TaskNode, TeamMember } from "@kynro/protocol";
+import { implementers, memberMode, parseRole, ROLE_MODES, roleNameProblem } from "@kynro/protocol";
+import type { MemberMode, ModelInfo, RoleInfo, RoleMode, SessionSnapshot, TaskNode, TeamMember } from "@kynro/protocol";
 import type { ProbeResult } from "@kynro/adapters";
 import { agentStatus } from "./navigation.js";
 import type { PickerOption, PickerSpec } from "./picker.js";
 
 /** What choosing an option does. The full-screen app carries these out. */
 export type GuideAction =
-  | { type: "commands"; commands: readonly string[]; keepGoing?: boolean }
+  | { type: "commands"; commands: readonly string[]; keepGoing?: boolean; then?: GuideAction }
   /** Ask for text in the prompt, then run the commands built from it. */
   | { type: "ask"; title: string; placeholder: string; initial?: string; commands: (text: string) => string[] }
   | { type: "pick"; picker: PickerSpec<GuideAction> }
   | { type: "diff"; taskIds: string[] }
   | { type: "team" }
-  /** Ask for the agent and model of `members[index]`, then of the next one, then start the team. */
-  | { type: "memberModels"; members: readonly MemberSpec[]; index: number; providers: readonly string[] }
-  /** Choose the roles of a new team one by one. */
-  | { type: "buildTeam"; members: readonly MemberSpec[]; providers: readonly string[] }
+  /** Ask for the agent and model of the next member of a team that is being put together. */
+  | { type: "addMember"; team: readonly MemberSpec[] }
+  /** Ask for the role of that member. */
+  | { type: "memberRole"; team: readonly MemberSpec[]; member: AgentChoice }
   /** Change the model of a member already on the team. */
   | { type: "changeModel"; member: TeamMember }
   | { type: "provider"; provider: string }
@@ -24,10 +24,16 @@ export type GuideAction =
   | { type: "inspect"; id: string }
   | { type: "close" };
 
-export interface MemberSpec {
+export interface AgentChoice {
   provider: string;
-  role: string;
   model?: string;
+}
+
+export interface MemberSpec extends AgentChoice {
+  role: string;
+  /** Set for roles the user created. */
+  roleMode?: RoleMode;
+  mode?: MemberMode;
 }
 
 export type GuidePicker = PickerSpec<GuideAction>;
@@ -421,90 +427,199 @@ export function planFailedPicker(goal: string): GuidePicker {
 function teamBlocker(p: ProbeResult, snap: SessionSnapshot): string | null {
   const status = agentStatus(p, snap);
   if (status !== "ready") return status;
-  return p.capabilities.tier === "experimental" ? "experimental; cannot join teams yet" : null;
+  return p.capabilities.tier === "experimental" && !snap.allowExperimental
+    ? "experimental · /settings allow-experimental on"
+    : null;
 }
 
-export function teamPicker(probes: readonly ProbeResult[], snap: SessionSnapshot): GuidePicker {
-  const usable = probes.filter((p) => !teamBlocker(p, snap)).map((p) => p.provider);
-  const blocked = probes.filter((p) => teamBlocker(p, snap)).map((p) => `${p.provider}: ${teamBlocker(p, snap)}`);
-  const first = usable.find((p) => p === snap.masterProvider) ?? usable[0];
-  const options: Array<PickerOption<GuideAction>> = [];
-  if (first) {
-    // A second provider reviews when there is one: it is less likely to share the author's blind spots.
-    const other = usable.find((p) => p !== first) ?? first;
-    const team = (label: string, description: string, members: MemberSpec[]): PickerOption<GuideAction> => ({
-      label,
-      description,
-      value: { type: "pick", picker: teamModelsPicker(members, usable) },
-    });
-    const planner = { provider: first, role: "planner" };
-    const reviewer = { provider: other, role: "reviewer" };
-    options.push(
-      team("General development", "Recommended · 3 agents", [planner, { provider: first, role: "implementer" }, reviewer]),
-      team("UI & frontend", "4 agents including a designer", [
-        planner,
-        { provider: other, role: "designer" },
-        { provider: first, role: "implementer" },
-        reviewer,
-      ]),
-      team("Parallel development", "4 agents · higher usage", [
-        planner,
-        { provider: first, role: "implementer" },
-        { provider: other, role: "implementer" },
-        reviewer,
-      ]),
-    );
-    options.push(
-      team("Small changes", "2 agents review each other", [
-        { provider: first, role: "lead" },
-        { provider: other, role: "general" },
-      ]),
+const canPlan = (p: Pick<ProbeResult, "capabilities">) => p.capabilities.canReadProject !== false;
+const cannotPlan = (provider: string) => `${provider} cannot read the project, so it cannot plan`;
+const agentName = ({ provider, model }: AgentChoice) => `${provider}/${model ?? "default"}`;
+
+interface TeamTemplate {
+  label: string;
+  description: string;
+  members: readonly MemberSpec[];
+}
+
+/** Ready-made teams. The first one is the recommended team. */
+function teamTemplates(probes: readonly ProbeResult[], snap: SessionSnapshot): TeamTemplate[] {
+  const usable = usableAgents(probes, snap);
+  const first = usable[0]?.provider;
+  if (!first) return [];
+  // A second provider reviews when there is one: it is less likely to share the author's blind spots.
+  const other = usable[1]?.provider ?? first;
+  const reader = usable.find(canPlan)?.provider;
+  // Without a planner, the Master plans.
+  const planner = reader ? [{ provider: reader, role: "planner" }] : [];
+  const implementer = { provider: first, role: "implementer" };
+  const reviewer = { provider: other, role: "reviewer" };
+  const template = (label: string, note: string, members: MemberSpec[]): TeamTemplate => ({
+    label, members, description: `${members.map((m) => m.role).join(" + ")}${note && ` · ${note}`}`,
+  });
+  return [
+    template("General development", "", [...planner, implementer, reviewer]),
+    template("UI & frontend", "", [...planner, { provider: other, role: "designer" }, implementer, reviewer]),
+    template("Parallel development", "higher usage", [
+      ...planner, implementer, { provider: other, role: "implementer" }, reviewer,
+    ]),
+    template("Small changes", "they review each other", [
+      { provider: first, role: "lead" }, { provider: other, role: "general" },
+    ]),
+  ];
+}
+
+/** Agents that can join a team, the Master's first. */
+function usableAgents(probes: readonly ProbeResult[], snap: SessionSnapshot): ProbeResult[] {
+  const isMaster = (p: ProbeResult) => Number(p.provider === snap.masterProvider);
+  return probes.filter((p) => !teamBlocker(p, snap)).sort((a, b) => isMaster(b) - isMaster(a));
+}
+
+/** Asks for the agent and model of the next member. From the second member on, the team can start instead. */
+export function addMemberPicker(
+  team: readonly MemberSpec[],
+  probes: readonly ProbeResult[],
+  snap: SessionSnapshot,
+  models: ReadonlyMap<string, readonly ModelInfo[]> = new Map(),
+): GuidePicker {
+  const usable = usableAgents(probes, snap);
+  const [recommended, ...templates] = teamTemplates(probes, snap);
+  const start = ({ members }: TeamTemplate): GuideAction => ({ type: "commands", commands: [devCommand(members)] });
+  const choose = (label: string, description: string, member: AgentChoice): PickerOption<GuideAction> => ({
+    label, description, value: { type: "memberRole", team, member },
+  });
+  const first: Array<PickerOption<GuideAction>> = [];
+  const ready = implementers(team).length > 0;
+  if (!recommended) {
+    first.push({ label: "Connect an agent", description: "No agent can join a team yet", value: { type: "recheck" } });
+  } else if (team.length === 0) {
+    first.push(
+      { label: "Recommended team", description: recommended.description, value: start(recommended) },
       {
-        label: "Custom team",
-        description: "Choose each role yourself",
-        value: { type: "buildTeam", members: [], providers: [first, ...usable.filter((p) => p !== first)] },
+        label: "Other templates",
+        description: templates.map((t) => t.label).join(", "),
+        value: {
+          type: "pick",
+          picker: {
+            title: "Which team fits the work?",
+            note: "The team starts with default models. Change them any time with /team.",
+            escLabel: "back",
+            options: templates.map((t) => ({ label: t.label, description: t.description, value: start(t) })),
+          },
+        },
       },
     );
   } else {
-    options.push({
-      label: "Connect an agent",
-      description: "No agent can join a team yet",
-      value: { type: "recheck" },
+    first.push({
+      label: `Start with ${plural(team.length, "member")}`,
+      description: "Add nobody else",
+      value: { type: "commands", commands: [devCommand(team)] },
+      ...(ready ? {} : { disabled: "nobody writes code yet, so add an implementer" }),
     });
   }
   return {
-    title: "What are you working on?",
-    ...(blocked.length > 0 ? { note: `Unavailable: ${blocked.join(" · ")}` } : {}),
-    options,
-    escLabel: "cancel",
+    title: `Member ${team.length + 1}: which agent and model?`,
+    ...(team.length > 0 ? { note: `So far: ${team.map((m) => `${roleName(m)} (${agentName(m)})`).join(" + ")}` } : {}),
+    filter: true,
+    escLabel: team.length > 0 ? "back" : "cancel",
+    initial: team.length > 0 && !ready ? 1 : 0,
+    options: [
+      ...first,
+      ...usable.flatMap(({ provider }) => {
+        const offered = models.get(provider) ?? [];
+        return [
+          choose(
+            `${provider} · Default`,
+            offered.find((m) => m.isDefault)?.name ?? `Whatever ${provider} is set to use`,
+            { provider },
+          ),
+          ...offered.map((m) =>
+            choose(`${provider} · ${m.name}`, [m.id, m.description].filter(Boolean).join(" · "), { provider, model: m.id }),
+          ),
+        ];
+      }),
+      ...probes.filter((p) => teamBlocker(p, snap)).map((p) => ({
+        label: p.provider, value: { type: "close" as const }, disabled: teamBlocker(p, snap)!,
+      })),
+    ],
   };
 }
 
-/** Adds one member at a time. The agent behind each role is chosen afterwards, together with its model. */
-export function buildTeamPicker(
-  members: readonly MemberSpec[],
-  providers: readonly string[],
+const roleName = (m: Pick<MemberSpec, "role" | "mode">) => (m.mode === "plan" ? `${m.role}, Plan mode` : m.role);
+
+/** What a role created in passing is told to do. The user can refine it later with /role. */
+function defaultInstructions(role: string, mode: RoleMode): string {
+  const duty = {
+    implement: `Do the part of the work that belongs to a ${role}, and leave the rest to the others.`,
+    review: `Check every change from the point of view of a ${role}, and ask for changes when something is wrong.`,
+    plan: `Plan the work from the point of view of a ${role}.`,
+    flexible: `Do the part of the work that belongs to a ${role}, and check the work of others from that point of view.`,
+  }[mode];
+  return `You are the ${role} of this team. ${duty}`;
+}
+
+/** Asks for the role of the next member. Tab switches between the normal mode and Plan mode. */
+export function memberRolePicker(
+  team: readonly MemberSpec[],
+  member: AgentChoice,
   roles: readonly RoleInfo[],
+  plans = true,
+  mode: MemberMode = "default",
 ): GuidePicker {
-  const add = ({ role, mode, summary }: RoleInfo): PickerOption<GuideAction> => ({
-    label: role,
-    description: summary,
-    value: {
-      type: "buildTeam",
-      members: [...members, { provider: (mode === "review" && providers[1]) || providers[0]!, role }],
-      providers,
-    },
+  const planOnly = mode === "plan";
+  const next = (role: string, roleMode?: RoleMode): GuideAction => ({
+    type: "addMember",
+    team: [...team, { ...member, role, ...(roleMode ? { roleMode } : {}), ...(planOnly ? { mode } : {}) }],
+  });
+  const refuse = (roleMode: RoleMode) =>
+    roleMode === "plan" && !plans ? { disabled: cannotPlan(member.provider) } : {};
+  const create = (role: string, roleMode: RoleMode): GuideAction => ({
+    type: "commands",
+    commands: [`/role add ${role} ${roleMode} ${defaultInstructions(role, roleMode)}`],
+    then: next(role, roleMode),
   });
   return {
-    title: members.length === 0 ? "Which role should the first member have?" : "Add another member?",
-    note: members.length === 0 ? "Create your own roles with /role" : `So far: ${members.map((m) => m.role).join(" + ")}`,
+    title: `Member ${team.length + 1}: which role?`,
+    note: `${agentName(member)} · ${planOnly ? "Plan mode: only plans, writes no code" : plans ? "Mode: Default" : cannotPlan(member.provider)}`,
+    filter: "Type to filter, or to name a role of your own",
     escLabel: "back",
-    options: [
-      ...(members.length > 0
-        ? [{ label: `Done, ${plural(members.length, "member")}`, value: { type: "pick" as const, picker: teamModelsPicker(members, providers) } }]
-        : []),
-      ...roles.map(add),
-    ],
+    options: roles.map((r) => ({
+      label: r.role,
+      description: r.summary,
+      value: next(r.role, r.custom ? r.mode : undefined),
+      ...refuse(r.mode),
+    })),
+    create: (text) => {
+      const role = text.trim().toLowerCase().replace(/\s+/g, "-");
+      if (parseRole(role, roles)) return null;
+      const problem = roleNameProblem(role);
+      return {
+        label: `Create role "${role}"`,
+        description: "Saved for later teams too",
+        ...(problem ? { disabled: problem } : {}),
+        value: planOnly
+          ? create(role, "plan")
+          : {
+              type: "pick",
+              picker: {
+                title: `How should the ${role} work?`,
+                note: "You can change this and add instructions later with /role.",
+                escLabel: "back",
+                options: ROLE_MODES.map((m) => ({
+                  label: m.mode, description: m.summary, value: create(role, m.mode), ...refuse(m.mode),
+                })),
+              },
+            },
+      };
+    },
+    ...(plans
+      ? {
+          tab: {
+            label: planOnly ? "default mode" : "plan mode",
+            spec: () => memberRolePicker(team, member, roles, plans, planOnly ? "default" : "plan"),
+          },
+        }
+      : {}),
   };
 }
 
@@ -555,27 +670,9 @@ export function rolesPicker(roles: readonly RoleInfo[]): GuidePicker {
 }
 
 const devCommand = (members: readonly MemberSpec[]) =>
-  `/dev ${members.map((m) => `${m.provider}${m.model ? `/${m.model}` : ""}:${m.role}`).join(" ")}`;
-
-function teamModelsPicker(members: readonly MemberSpec[], providers: readonly string[]): GuidePicker {
-  return {
-    title: "Which models should the team use?",
-    note: members.map((m) => `${m.role} · ${m.provider}`).join("   /   "),
-    escLabel: "back",
-    options: [
-      {
-        label: "Start team",
-        description: "Use default models",
-        value: { type: "commands", commands: [devCommand(members)] },
-      },
-      {
-        label: "Choose for each member",
-        description: "Customize agents and models",
-        value: { type: "memberModels", members, index: 0, providers },
-      },
-    ],
-  };
-}
+  `/dev ${members
+    .map((m) => `${m.provider}${m.model ? `/${m.model}` : ""}:${m.role}${m.mode === "plan" ? ":plan" : ""}`)
+    .join(" ")}`;
 
 function modelOptions(
   provider: string,
@@ -606,55 +703,6 @@ function modelOptions(
   };
 }
 
-/** Lists every usable agent's models, so a role can also move to another provider. */
-export function memberModelPicker(
-  members: readonly MemberSpec[],
-  index: number,
-  catalog: ReadonlyArray<{ provider: string; models: readonly ModelInfo[] }>,
-): GuidePicker {
-  const { provider: current, role } = members[index]!;
-  const known = parseRole(role);
-  const summary = AGENT_ROLES.find((r) => r.role === known)?.summary;
-  const providers = catalog.map((c) => c.provider);
-  const choose = (provider: string, model?: string): GuideAction => {
-    const chosen = members.map((m, i) => (i === index ? { provider, role, ...(model ? { model } : {}) } : m));
-    return index + 1 < members.length
-      ? { type: "memberModels", members: chosen, index: index + 1, providers }
-      : {
-          type: "pick",
-          picker: {
-            title: "Review your team",
-            note: chosen.map((m) => `${m.role} · ${m.provider}/${m.model ?? "default"}`).join("  |  "),
-            escLabel: "back",
-            options: [
-              { label: "Start team", value: { type: "commands", commands: [devCommand(chosen)] } },
-              { label: "Cancel", value: { type: "close" } },
-            ],
-          },
-        };
-  };
-  return {
-    title: `Agent and model for the ${role} (${index + 1} of ${members.length})`,
-    ...(summary ? { note: summary } : {}),
-    options: [...catalog]
-      .sort((a, b) => Number(b.provider === current) - Number(a.provider === current))
-      .flatMap(({ provider, models }) => [
-        {
-          label: `${provider} · Default`,
-          description: models.find((m) => m.isDefault)?.name ?? `Whatever ${provider} is set to use`,
-          value: choose(provider),
-        },
-        ...models.map((m) => ({
-          label: `${provider} · ${m.name}`,
-          description: [m.id, m.description].filter(Boolean).join(" · "),
-          value: choose(provider, m.id),
-        })),
-      ]),
-    filter: true,
-    escLabel: "back",
-  };
-}
-
 export function changeModelPicker(member: TeamMember, models: readonly ModelInfo[]): GuidePicker {
   return {
     title: `Which model should ${member.instanceId} use?`,
@@ -665,7 +713,7 @@ export function changeModelPicker(member: TeamMember, models: readonly ModelInfo
   };
 }
 
-/** Members of the current team, each leading to its model and role. */
+/** Members of the current team, each leading to its model, role and mode. */
 export function membersPicker(team: readonly TeamMember[], roles: readonly RoleInfo[]): GuidePicker {
   return {
     title: "Which member do you want to change?",
@@ -673,7 +721,7 @@ export function membersPicker(team: readonly TeamMember[], roles: readonly RoleI
     options: [
       ...team.map((m) => ({
         label: m.instanceId,
-        description: `${m.role} · ${m.model ?? "default model"}`,
+        description: `${roleName(m)} · ${m.model ?? "default model"}`,
         value: {
           type: "pick" as const,
           picker: {
@@ -690,14 +738,27 @@ export function membersPicker(team: readonly TeamMember[], roles: readonly RoleI
                     title: `Which role should ${m.instanceId} have?`,
                     escLabel: "back",
                     initial: roles.findIndex((r) => r.role === m.role),
-                    options: roles.map(({ role, summary }) => ({
+                    options: roles.map(({ role, summary, mode }) => ({
                       label: role,
                       description: summary,
                       value: { type: "commands" as const, commands: [`/team role ${m.instanceId} ${role}`] },
+                      ...(mode === "plan" && !canPlan(m) ? { disabled: cannotPlan(m.provider) } : {}),
                     })),
                   },
                 },
               },
+              m.mode === "plan"
+                ? {
+                    label: "Mode",
+                    description: `Plan · switch back to normal work as ${m.role}`,
+                    value: { type: "commands" as const, commands: [`/team mode ${m.instanceId} default`] },
+                  }
+                : {
+                    label: "Mode",
+                    description: "Default · switch to Plan mode: only plans, writes no code",
+                    value: { type: "commands" as const, commands: [`/team mode ${m.instanceId} plan`] },
+                    ...(canPlan(m) ? {} : { disabled: cannotPlan(m.provider) }),
+                  },
             ],
           },
         },

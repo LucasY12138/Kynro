@@ -43,6 +43,7 @@ export function evaluateCapabilities(params: {
       canResumeSession: params.canResumeSession,
       canInterrupt: true,
       canReadUsage: params.canReadUsage,
+      canReadProject: true,
       highRiskDisabled: false,
       notes: ["Deterministic local test adapter (no network calls)."],
     };
@@ -60,6 +61,7 @@ export function evaluateCapabilities(params: {
       canResumeSession: false,
       canInterrupt: false,
       canReadUsage: false,
+      canReadProject: false,
       highRiskDisabled: true,
       highRiskDisabledReason: "CLI binary missing or version could not be parsed.",
       notes: ["Install the official CLI and verify with /doctor."],
@@ -79,6 +81,7 @@ export function evaluateCapabilities(params: {
       canResumeSession: params.canResumeSession,
       canInterrupt: true,
       canReadUsage: params.canReadUsage,
+      canReadProject: true,
       highRiskDisabled: !verifiedRange,
       ...(verifiedRange
         ? {}
@@ -105,6 +108,7 @@ export function evaluateCapabilities(params: {
       canResumeSession: params.canResumeSession,
       canInterrupt: true,
       canReadUsage: params.canReadUsage,
+      canReadProject: true,
       highRiskDisabled: !verifiedRange,
       ...(verifiedRange
         ? {}
@@ -131,6 +135,7 @@ export function evaluateCapabilities(params: {
       canResumeSession: params.canResumeSession,
       canInterrupt: true,
       canReadUsage: false,
+      canReadProject: false, // It runs with every tool turned off.
       highRiskDisabled: true,
       highRiskDisabledReason: verifiedRange
         ? "Claude Code is experimental in Phase 1 pending third-party terms & billing matrix verification."
@@ -153,6 +158,7 @@ export function evaluateCapabilities(params: {
     canResumeSession: false,
     canInterrupt: false,
     canReadUsage: false,
+    canReadProject: false,
     highRiskDisabled: true,
     highRiskDisabledReason: `Unknown provider '${params.provider}'.`,
     notes: [],

@@ -13,7 +13,7 @@ import { Picker } from "./picker.js";
 import { Screen, type Frame, type ScreenOptions } from "./screen.js";
 import { formatDuration, oneLine, providerColor, sanitizeTerminalText, style, truncateVisible, visibleWidth } from "./theme.js";
 import {
-  assigneePicker, buildTeamPicker, changeModelPicker, goalAsk, memberModelPicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, reviewerPicker, rolesPicker, teamPicker,
+  addMemberPicker, assigneePicker, changeModelPicker, goalAsk, memberRolePicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, reviewerPicker, rolesPicker,
   type GuideAction, type GuidePicker, type GuideStep,
 } from "./team-guide.js";
 import { Transcript } from "./transcript.js";
@@ -280,7 +280,7 @@ export class FullscreenApp {
   // ---- Commands --------------------------------------------------------------------------
 
   /** Runs what the user typed, opening a menu for commands that are missing their arguments. */
-  private async dispatch(input: string): Promise<void> {
+  private async dispatch(input: string): Promise<unknown> {
     const { ask } = this;
     this.ask = null;
     if (ask && !input.startsWith("/")) return this.submit(ask.commands(input));
@@ -344,8 +344,8 @@ export class FullscreenApp {
     return this.submit([input]);
   }
 
-  /** Runs commands in order. Stops at the first failure unless `keepGoing` is set. */
-  private async submit(inputs: readonly string[], opts: { keepGoing?: boolean } = {}): Promise<void> {
+  /** Runs commands in order. Stops at the first failure unless `keepGoing` is set. Returns whether all went well. */
+  private async submit(inputs: readonly string[], opts: { keepGoing?: boolean } = {}): Promise<boolean> {
     this.busy = true;
     this.cancelling = false;
     this.picker = null;
@@ -366,7 +366,7 @@ export class FullscreenApp {
     this.cli.live.finishCommand();
     if (exit) {
       this.finish?.();
-      return;
+      return false;
     }
     await this.cli.refreshSnapshot().catch(() => null);
     this.nextApproval();
@@ -386,6 +386,7 @@ export class FullscreenApp {
       else await this.guide(true).catch(() => {});
     }
     this.screen.update();
+    return ok && !cancelled;
   }
 
   private async execute(input: string): Promise<{ ok: boolean; exit: boolean; goal: string | null }> {
@@ -491,7 +492,7 @@ export class FullscreenApp {
       if (this.needsSetup) {
         this.transcript.add("notice", "Choose the agent that will lead the team, then use /dev to pick its members.");
         this.open(connectionPicker(probes, snap));
-      } else this.open(teamPicker(probes, snap));
+      } else await this.perform({ type: "addMember", team: [] });
     }
   }
 
@@ -513,17 +514,11 @@ export class FullscreenApp {
     this.open(modelPicker(provider, models, snap, unreviewed), back);
   }
 
-  private async openMemberModels(
-    providers: readonly string[],
-    build: (catalog: Array<{ provider: string; models: ModelInfo[] }>) => GuidePicker,
-    back: GuidePicker[],
-  ): Promise<void> {
-    const catalog = await this.load("Loading models…", () =>
-      // One provider failing to list its models must not hide the others; its default still works.
-      Promise.all(providers.map(async (provider) => ({ provider, models: await this.cli.models(provider).catch(() => []) }))),
-    );
-    if (catalog) this.open(build(catalog), back);
-    else if (back.length > 0) this.open(back.at(-1)!, back.slice(0, -1));
+  /** The models of several agents. One that cannot list its models must not hide the others; its default still works. */
+  private async catalog(providers: readonly string[]): Promise<Map<string, ModelInfo[]> | null> {
+    return this.load("Loading models…", async () => new Map(await Promise.all(
+      providers.map(async (p) => [p, await this.cli.models(p).catch(() => [])] as const),
+    )));
   }
 
   private async showDiffs(taskIds: string[]): Promise<void> {
@@ -538,7 +533,10 @@ export class FullscreenApp {
   private async perform(action: GuideAction, back: GuidePicker[] = []): Promise<void> {
     switch (action.type) {
       case "commands":
-        return this.submit(action.commands, { keepGoing: action.keepGoing ?? false });
+        if (await this.submit(action.commands, { keepGoing: action.keepGoing ?? false }) && action.then) {
+          return this.perform(action.then, back);
+        }
+        return;
       case "ask":
         this.ask = action;
         if (action.initial) this.composer.setText(action.initial);
@@ -550,17 +548,27 @@ export class FullscreenApp {
         return this.guide();
       case "team":
         return this.openTeam();
-      case "memberModels": {
-        const { members, index, providers } = action;
-        return this.openMemberModels(providers, (catalog) => memberModelPicker(members, index, catalog), back);
+      case "addMember": {
+        const { probes } = this;
+        const snap = this.cli.snapshot;
+        if (!probes || !snap) return this.openTeam();
+        const models = await this.catalog(probes.filter((p) => agentStatus(p, snap) === "ready").map((p) => p.provider));
+        if (models) this.open(addMemberPicker(action.team, probes, snap, models), back);
+        else if (back.length > 0) this.open(back.at(-1)!, back.slice(0, -1));
+        return;
       }
-      case "buildTeam": {
-        const { members, providers } = action;
-        return this.open(buildTeamPicker(members, providers, await this.cli.roles()), back);
+      case "memberRole": {
+        const { team, member } = action;
+        const probe = this.probes?.find((p) => p.provider === member.provider);
+        const plans = probe?.capabilities.canReadProject !== false;
+        return this.open(memberRolePicker(team, member, await this.cli.roles(), plans), back);
       }
       case "changeModel": {
         const { member } = action;
-        return this.openMemberModels([member.provider], (catalog) => changeModelPicker(member, catalog[0]!.models), back);
+        const models = await this.catalog([member.provider]);
+        if (models) this.open(changeModelPicker(member, models.get(member.provider)!), back);
+        else if (back.length > 0) this.open(back.at(-1)!, back.slice(0, -1));
+        return;
       }
       case "provider":
         return this.openModels(action.provider, back);

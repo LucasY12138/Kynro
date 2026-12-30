@@ -18,8 +18,12 @@ export interface PickerSpec<T> {
   initial?: number;
   /** Reserve a second line for each description, even in a wide terminal. */
   stacked?: boolean;
-  /** Typing narrows the list instead of leaving the picker. */
-  filter?: boolean;
+  /** Typing narrows the list instead of leaving the picker. Text replaces the usual hint. */
+  filter?: boolean | string;
+  /** Offers an extra option for what was typed into the filter. */
+  create?: (text: string) => PickerOption<T> | null;
+  /** Tab swaps the menu for another version of itself, keeping the place in the list. */
+  tab?: { label: string; spec: () => PickerSpec<T> };
   /** What Esc does, for the key hint. */
   escLabel?: string;
 }
@@ -37,17 +41,31 @@ export class Picker<T> {
   private index: number;
   private query = "";
 
-  constructor(readonly spec: PickerSpec<T>) {
+  constructor(private current: PickerSpec<T>) {
+    const spec = current;
     this.index = Math.max(0, Math.min(spec.initial ?? 0, spec.options.length - 1));
+  }
+
+  get spec(): PickerSpec<T> {
+    return this.current;
   }
 
   private get shown(): ReadonlyArray<PickerOption<T>> {
     const words = this.query.toLowerCase().split(/\s+/).filter(Boolean);
     if (words.length === 0) return this.spec.options;
-    return this.spec.options.filter((o) => {
-      const text = `${o.label} ${o.description ?? ""}`.toLowerCase();
-      return words.every((w) => text.includes(w));
-    });
+    const created = this.spec.create?.(this.query);
+    // Names come before mentions in a description.
+    const rank = ({ label }: PickerOption<T>) => {
+      const name = label.toLowerCase();
+      return name.startsWith(words.join(" ")) ? 0 : words.every((w) => name.includes(w)) ? 1 : 2;
+    };
+    const found = this.spec.options
+      .filter((o) => {
+        const text = `${o.label} ${o.description ?? ""}`.toLowerCase();
+        return words.every((w) => text.includes(w));
+      })
+      .sort((a, b) => rank(a) - rank(b));
+    return created ? [...found, created] : found;
   }
 
   get selected(): PickerOption<T> | undefined {
@@ -81,6 +99,9 @@ export class Picker<T> {
     } else if (event.name === "backspace" && this.query) {
       this.query = graphemes(this.query).slice(0, -1).join("");
       this.index = 0;
+    } else if (event.name === "tab" && this.spec.tab) {
+      this.current = this.spec.tab.spec();
+      this.index = Math.max(0, Math.min(this.index, this.shown.length - 1));
     }
     return { type: "none" };
   }
@@ -93,8 +114,10 @@ export class Picker<T> {
     const esc = this.query ? "clear filter" : this.spec.escLabel ?? "later";
     const count = this.shown.length;
     const more = count ? ` · ${this.index + 1}/${count}` : "";
-    const keys = `↑↓ select · enter confirm · esc ${esc}`;
-    return visibleWidth(keys + more) <= width ? keys + more : `↑↓ move · enter OK · esc ${esc}`;
+    const tab = this.spec.tab ? ` · tab ${this.spec.tab.label}` : "";
+    const keys = `↑↓ select · enter confirm${tab} · esc ${esc}`;
+    if (visibleWidth(keys + more) <= width) return keys + more;
+    return `${tab ? "enter OK" : "↑↓ move · enter OK"}${tab} · esc ${esc}`;
   }
 
   render(width: number, maxRows: number): string[] {
@@ -102,7 +125,7 @@ export class Picker<T> {
     const options = this.shown;
     const inner = Math.max(4, width - 4);
     const head = [style.bold(title)];
-    if (filter) head.push(this.query ? `${style.muted("Filter:")} ${this.query}` : style.muted("Type to filter"));
+    if (filter) head.push(this.query ? `${style.muted("Filter:")} ${this.query}` : style.muted(typeof filter === "string" ? filter : "Type to filter"));
     const stacked = this.spec.stacked || (width < 66 && options.some((o) => o.description || o.disabled));
     const stride = stacked && maxRows - 2 - head.length >= 2 ? 2 : 1;
     const notes = note ? wrapVisible(oneLine(note), inner) : [];

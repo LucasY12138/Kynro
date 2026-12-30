@@ -40,7 +40,6 @@ export interface SessionWorkerOptions {
   registry?: AdapterRegistry;
   token?: string;
   stopOnForegroundDisconnect?: boolean;
-  allowExperimental?: boolean;
 }
 
 export class SessionWorker {
@@ -94,7 +93,6 @@ export class SessionWorker {
       store: this.store,
       registry,
       sessionId: this.sessionId,
-      ...(opts.allowExperimental !== undefined ? { allowExperimental: opts.allowExperimental } : {}),
     });
     this.planner = new TeamPlanner({
       store: this.store,
@@ -127,7 +125,6 @@ export class SessionWorker {
       core: this.core,
       registry,
       sessionId: this.sessionId,
-      ...(opts.allowExperimental !== undefined ? { allowExperimental: opts.allowExperimental } : {}),
     });
 
     this.unsubscribeCore = this.core.onEvent((event) => {
@@ -487,16 +484,13 @@ export class SessionWorker {
           ...(typeof params.allowExperimental === "boolean"
             ? { allowExperimental: params.allowExperimental }
             : {}),
+          ...(typeof params.confirmPlan === "boolean" ? { confirmPlan: params.confirmPlan } : {}),
         });
       }
 
       case "team.dev": {
         const specs = Array.isArray(params.specs) ? (params.specs as TeamMemberSpec[]) : undefined;
-        const result = await this.planner.initDevTeam(specs, {
-          ...(typeof params.allowExperimental === "boolean"
-            ? { allowExperimental: params.allowExperimental }
-            : {}),
-        });
+        const result = await this.planner.initDevTeam(specs);
         this.core.emitLiveEvent("team.updated", "core", {
           memberIds: result.members.map((m) => m.instanceId),
         });
@@ -511,6 +505,7 @@ export class SessionWorker {
         if (params.model !== undefined) {
           return this.planner.updateMemberModel(instanceId, params.model === null ? null : String(params.model));
         }
+        if (params.mode !== undefined) return this.planner.updateMemberMode(instanceId, String(params.mode));
         return this.planner.updateMemberRole(instanceId, String(params.role ?? "general"));
       }
 

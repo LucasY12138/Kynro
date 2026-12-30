@@ -180,7 +180,8 @@ export function renderTeam(
 
   if (opts?.styled) {
     const liveMap = new Map((opts.liveStates ?? []).map((s) => [s.instanceId, s]));
-    const roleWidth = columnWidth(members.map((m) => m.role)) + 2;
+    const roleOf = (m: TeamMember) => (m.mode === "plan" ? `${m.role} · plan mode` : m.role);
+    const roleWidth = columnWidth(members.map(roleOf)) + 2;
     const modelWidth = columnWidth(members.map((m) => m.model ?? "default model"));
     const rows = members.map((m) => {
       const live = liveMap.get(m.instanceId);
@@ -194,7 +195,7 @@ export function renderTeam(
               ? style.error("✗")
               : style.accent("○");
       const id = padVisibleEnd(providerColor(m.provider)(style.bold(m.instanceId)), 11);
-      const role = padVisibleEnd(style.brand(`[${m.role}]`), roleWidth);
+      const role = padVisibleEnd(style.brand(`[${roleOf(m)}]`), roleWidth);
       const statusLabel =
         effStatus === "working"
           ? style.warn(`working${live?.detail ? ` · ${live.detail}` : ""}`)

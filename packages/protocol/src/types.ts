@@ -89,6 +89,8 @@ export interface ProviderCapabilities {
   canResumeSession: boolean;
   canInterrupt: boolean;
   canReadUsage: boolean;
+  /** Whether the agent can open the files of a project it is given. Planning needs that. */
+  canReadProject: boolean;
   highRiskDisabled: boolean;
   highRiskDisabledReason?: string;
   notes: string[];
@@ -124,11 +126,15 @@ export interface ModelInfo {
   isDefault?: boolean;
 }
 
+export type MemberMode = "default" | "plan";
+
 export interface TeamMember {
   instanceId: string;
   provider: ProviderId;
   model: string | null;
   role: AgentRole;
+  /** `plan` keeps the member to planning, whatever its role does. */
+  mode?: MemberMode;
   /** Set for roles the user created. */
   roleMode?: RoleMode;
   roleInstructions?: string;
@@ -258,6 +264,10 @@ export interface SessionSnapshot {
   pendingApprovals: ApprovalRecord[];
   activeTurnId: string | null;
   allowedProviders: ProviderId[];
+  /** Whether agents that are not fully verified, such as Claude Code, may be used. */
+  allowExperimental: boolean;
+  /** Whether the user confirms a plan before the team starts on it. */
+  confirmPlan: boolean;
   dataScopes: Record<string, string[]>;
   team: TeamMember[];
   updatedAt: string;

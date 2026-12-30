@@ -29,6 +29,7 @@ import {
   type TaskEvidence,
   type TaskNode,
   type TaskStatus,
+  type MemberMode,
   type TeamMember,
   type TurnSummary,
   type UsageReading,
@@ -49,6 +50,8 @@ export interface ProjectRecord {
   allowedProviders: ProviderId[];
   dataScopes: Record<string, string[]>;
   forbidExtraCost: boolean;
+  allowExperimental: boolean;
+  confirmPlan: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -104,6 +107,15 @@ export class StoreReadOnlyError extends Error {
 }
 
 const MAX_DIFF_CHARS = 1_000_000;
+const DEFAULT_PROVIDERS: readonly ProviderId[] = ["codex", "agy", "claude"];
+
+export interface ProjectSettings {
+  allowedProviders?: ProviderId[];
+  dataScopes?: Record<string, string[]>;
+  forbidExtraCost?: boolean;
+  allowExperimental?: boolean;
+  confirmPlan?: boolean;
+}
 
 export class SessionStore {
   readonly dbPath: string;
@@ -264,86 +276,33 @@ export class SessionStore {
     return rows.map((r) => r.name);
   }
 
-  upsertProject(params: {
-    rootPath: string;
-    allowedProviders?: ProviderId[];
-    dataScopes?: Record<string, string[]>;
-    forbidExtraCost?: boolean;
-    policyVersion?: string;
-  }): ProjectRecord {
+  upsertProject(params: { rootPath: string; policyVersion?: string } & ProjectSettings): ProjectRecord {
     this.assertWritable();
     const now = new Date().toISOString();
-    const existing = this.db
-      .prepare("SELECT * FROM projects WHERE root_path = ?")
-      .get(params.rootPath) as Record<string, unknown> | undefined;
-
-    if (existing) {
-      const allowedProviders =
-        params.allowedProviders ?? (JSON.parse(String(existing.allowed_providers_json)) as ProviderId[]);
-      const dataScopes =
-        params.dataScopes ?? (JSON.parse(String(existing.data_scopes_json)) as Record<string, string[]>);
-      const forbidExtraCost =
-        params.forbidExtraCost ?? Boolean(existing.forbid_extra_cost);
-      const policyVersion = params.policyVersion ?? String(existing.policy_version);
-
+    const known = this.db.prepare("SELECT id FROM projects WHERE root_path = ?").get(params.rootPath);
+    const id = known ? String(known.id) : `proj_${randomUUID().slice(0, 8)}`;
+    if (!known) {
       this.db
         .prepare(
-          `UPDATE projects
-           SET policy_version = ?, allowed_providers_json = ?, data_scopes_json = ?, forbid_extra_cost = ?, updated_at = ?
-           WHERE id = ?`,
+          `INSERT INTO projects (id, root_path, policy_version, allowed_providers_json, data_scopes_json, forbid_extra_cost, created_at, updated_at)
+           VALUES (?, ?, '1.0', ?, '{}', 1, ?, ?)`,
         )
-        .run(
-          policyVersion,
-          JSON.stringify(allowedProviders),
-          JSON.stringify(dataScopes),
-          forbidExtraCost ? 1 : 0,
-          now,
-          String(existing.id),
-        );
-      return {
-        id: String(existing.id),
-        rootPath: String(existing.root_path),
-        policyVersion,
-        allowedProviders,
-        dataScopes,
-        forbidExtraCost,
-        createdAt: String(existing.created_at),
-        updatedAt: now,
-      };
+        .run(id, params.rootPath, JSON.stringify(DEFAULT_PROVIDERS), now, now);
     }
-
-    const id = `proj_${randomUUID().slice(0, 8)}`;
-    const allowedProviders: ProviderId[] = params.allowedProviders ?? ["codex", "agy"];
-    const dataScopes = params.dataScopes ?? {};
-    const forbidExtraCost = params.forbidExtraCost ?? true;
-    const policyVersion = params.policyVersion ?? "1.0";
-
-    this.db
-      .prepare(
-        `INSERT INTO projects (id, root_path, policy_version, allowed_providers_json, data_scopes_json, forbid_extra_cost, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        params.rootPath,
-        policyVersion,
-        JSON.stringify(allowedProviders),
-        JSON.stringify(dataScopes),
-        forbidExtraCost ? 1 : 0,
-        now,
-        now,
-      );
-
-    return {
-      id,
-      rootPath: params.rootPath,
-      policyVersion,
-      allowedProviders,
-      dataScopes,
-      forbidExtraCost,
-      createdAt: now,
-      updatedAt: now,
+    const flag = (value?: boolean) => (value === undefined ? undefined : Number(value));
+    const updates = {
+      policy_version: params.policyVersion,
+      allowed_providers_json: params.allowedProviders && JSON.stringify(params.allowedProviders),
+      data_scopes_json: params.dataScopes && JSON.stringify(params.dataScopes),
+      forbid_extra_cost: flag(params.forbidExtraCost),
+      allow_experimental: flag(params.allowExperimental),
+      confirm_plan: flag(params.confirmPlan),
+      updated_at: now,
     };
+    for (const [column, value] of Object.entries(updates)) {
+      if (value !== undefined) this.db.prepare(`UPDATE projects SET ${column} = ? WHERE id = ?`).run(value, id);
+    }
+    return this.getProjectById(id)!;
   }
 
   getProjectById(projectId: string): ProjectRecord | null {
@@ -359,6 +318,8 @@ export class SessionStore {
       allowedProviders: JSON.parse(String(row.allowed_providers_json)) as ProviderId[],
       dataScopes: JSON.parse(String(row.data_scopes_json)) as Record<string, string[]>,
       forbidExtraCost: Boolean(row.forbid_extra_cost),
+      allowExperimental: Boolean(row.allow_experimental),
+      confirmPlan: Boolean(row.confirm_plan),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -423,14 +384,12 @@ export class SessionStore {
     if (this.readOnlyRecovery) return null;
     const row = this.db
       .prepare(
-        `SELECT s.*, p.root_path, p.allowed_providers_json, p.data_scopes_json, p.forbid_extra_cost
-         FROM sessions s
-         JOIN projects p ON p.id = s.project_id
-         WHERE s.id = ?`,
+        "SELECT * FROM sessions WHERE id = ?",
       )
       .get(sessionId) as Record<string, unknown> | undefined;
 
     if (!row) return null;
+    const project = this.getProjectById(String(row.project_id))!;
     const pendingApprovals = this.listApprovals(sessionId, "pending");
     const team = this.listTeamMembers(sessionId);
     const backgroundConsent = row.background_consent_json
@@ -439,7 +398,7 @@ export class SessionStore {
     return {
       protocolVersion: PROTOCOL_VERSION,
       sessionId: String(row.id),
-      projectRoot: String(row.root_path),
+      projectRoot: project.rootPath,
       status: String(row.status) as SessionStatus,
       mode: String(row.mode) as SessionMode,
       backgroundConsent,
@@ -448,11 +407,13 @@ export class SessionStore {
       masterEpoch: Number(row.master_epoch),
       lastSeq: Number(row.last_seq),
       budgetSummary: String(row.budget_summary),
-      forbidExtraCost: Boolean(row.forbid_extra_cost),
+      forbidExtraCost: project.forbidExtraCost,
+      allowExperimental: project.allowExperimental,
+      confirmPlan: project.confirmPlan,
       pendingApprovals,
       activeTurnId: row.active_turn_id ? String(row.active_turn_id) : null,
-      allowedProviders: JSON.parse(String(row.allowed_providers_json)) as ProviderId[],
-      dataScopes: JSON.parse(String(row.data_scopes_json)) as Record<string, string[]>,
+      allowedProviders: project.allowedProviders,
+      dataScopes: project.dataScopes,
       team,
       updatedAt: String(row.updated_at),
     };
@@ -479,14 +440,7 @@ export class SessionStore {
       .run(turnId, new Date().toISOString(), sessionId);
   }
 
-  updateProjectSettings(
-    sessionId: string,
-    updates: {
-      allowedProviders?: ProviderId[];
-      dataScopes?: Record<string, string[]>;
-      forbidExtraCost?: boolean;
-    },
-  ): SessionSnapshot {
+  updateProjectSettings(sessionId: string, updates: ProjectSettings): SessionSnapshot {
     this.assertWritable();
     const snap = this.getSessionSnapshot(sessionId);
     if (!snap) throw new Error(`Session not found: ${sessionId}`);
@@ -1078,12 +1032,13 @@ export class SessionStore {
     this.db
       .prepare(
         `INSERT INTO team_members (
-          instance_id, session_id, provider, model, role, priority, status, worktree_path, capabilities_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          instance_id, session_id, provider, model, role, mode, priority, status, worktree_path, capabilities_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_id, instance_id) DO UPDATE SET
           provider = excluded.provider,
           model = excluded.model,
           role = excluded.role,
+          mode = excluded.mode,
           priority = excluded.priority,
           status = excluded.status,
           worktree_path = excluded.worktree_path,
@@ -1096,6 +1051,7 @@ export class SessionStore {
         member.provider,
         member.model,
         member.role,
+        member.mode ?? "default",
         member.priority,
         member.status,
         member.worktreePath,
@@ -1121,6 +1077,7 @@ export class SessionStore {
       provider: String(r.provider) as ProviderId,
       model: r.model ? String(r.model) : null,
       role: String(r.role) as AgentRole,
+      mode: String(r.mode) as MemberMode,
       ...(r.role_mode
         ? { roleMode: String(r.role_mode) as RoleMode, roleInstructions: String(r.role_instructions) }
         : {}),

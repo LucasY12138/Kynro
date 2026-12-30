@@ -28,6 +28,7 @@ export class ExampleCustomAdapter {
       canResumeSession: true,
       canInterrupt: true,
       canReadUsage: false,
+      canReadProject: true, // Whether it can open files in the `cwd` it is started with.
       highRiskDisabled: false,
       notes: ["Reference custom adapter plugin"],
     };

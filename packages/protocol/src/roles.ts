@@ -43,11 +43,20 @@ export function parseRole(raw: string, custom: readonly RoleInfo[] = []): AgentR
   return ALIASES[name] ?? [...AGENT_ROLES, ...custom].find((r) => r.role === name)?.role ?? null;
 }
 
-type RoleHolder = Pick<TeamMember, "role" | "roleMode" | "roleInstructions">;
+/** Why a name cannot be used for a new role, or null when it can. */
+export function roleNameProblem(name: string): string | null {
+  if (!/^\p{L}[\p{L}\p{N}_-]{0,23}$/u.test(name)) {
+    return "A role name starts with a letter and has up to 24 letters, digits, - or _.";
+  }
+  return parseRole(name) || name === "master" || name === "user" ? `'${name}' is a built-in name. Choose another one.` : null;
+}
+
+type RoleHolder = Pick<TeamMember, "role" | "mode" | "roleMode" | "roleInstructions">;
 
 const builtin = (member: RoleHolder) => AGENT_ROLES.find((r) => r.role === member.role);
 
 export function memberMode(member: RoleHolder): RoleMode {
+  if (member.mode === "plan") return "plan";
   return member.roleMode ?? builtin(member)?.mode ?? "flexible";
 }
 
@@ -57,8 +66,10 @@ export function memberDuties(member: RoleHolder): { instructions: string; summar
   return { instructions: own, summary: member.roleInstructions ?? builtin(member)?.summary ?? "" };
 }
 
-/** Members that may be given tasks. A team without any falls back to everyone, so work is never stuck. */
+export const NO_IMPLEMENTER =
+  "Nobody on this team writes code. Add an implementer with /dev, or change a role or mode with /team.";
+
+/** Members that may be given tasks. */
 export function implementers<T extends RoleHolder>(team: readonly T[]): T[] {
-  const able = team.filter((m) => !["plan", "review"].includes(memberMode(m)));
-  return able.length > 0 ? able : [...team];
+  return team.filter((m) => !["plan", "review"].includes(memberMode(m)));
 }

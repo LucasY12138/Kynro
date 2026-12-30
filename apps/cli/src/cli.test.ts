@@ -201,6 +201,8 @@ test("narrow-terminal rendering uses clear text badges without relying on ANSI c
       pendingApprovals: [],
       activeTurnId: null,
       allowedProviders: ["codex", "agy"],
+      allowExperimental: true,
+      confirmPlan: false,
       dataScopes: {},
       team: [],
       updatedAt: new Date().toISOString(),

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentAdapter, AdapterRegistry } from "@kynro/adapters";
 import { randomUUID } from "node:crypto";
-import { implementers, memberDuties, memberMode, type MasterReply, type SessionEventType, type TaskDetail, type TaskNode } from "@kynro/protocol";
+import { implementers, memberDuties, memberMode, NO_IMPLEMENTER, type MasterReply, type SessionEventType, type TaskDetail, type TaskNode } from "@kynro/protocol";
 import { PolicyEngine } from "@kynro/policy";
 import type { SessionStore } from "@kynro/store";
 import { containsCredential, redactCredentials } from "@kynro/store";
@@ -12,6 +12,7 @@ import type { CommsAndReviewEngine, PlanValidationResult, TeamPlanner, ProposedT
 import { parseAgentJson } from "./agent-json.js";
 import { runTests, testCommand, testCommandFor } from "./test-runner.js";
 import {
+  runGit,
   sha256,
   type WorkspaceManager,
   type WorkspaceBaseline,
@@ -37,8 +38,17 @@ const planInstructions = (tests: string) => [
   "A task also receives the finished files of the tasks it depends on. When there is a designer and the goal has a user interface, start with a design task that writes files such as docs/design.md, and make the tasks that build it depend on that task.",
   "Tasks that can run at the same time must not share files. Prefer independent tasks, and as few as the goal needs.",
   `After each task the whole suite runs with \`${tests}\`, without network access${tests === "npm test" ? "" : " or writing files"}. Packages in node_modules can be used. The suite must pass before later tasks exist, so give each task its own tests.`,
-  "When previousPlan is present, revise it as the goal asks.",
+  "When previousPlan is present, revise it as the goal asks. When draft and comments are present, return the draft with the comments that are right worked in.",
 ].join("\n");
+
+const COMMENT_INSTRUCTIONS = [
+  "You are in plan mode. Another planner wrote draft for goal, and other agents will implement it. Read the files in the current directory and check the draft.",
+  "Do not create, edit or delete files, and do not run commands that change anything.",
+  'Return only JSON: {"comments": "..."}. Name what is wrong, missing or needlessly complicated, and what to do instead. Leave comments empty when the draft is good.',
+].join("\n");
+
+/** Files listed for an agent that cannot open them. */
+const MAX_LISTED_FILES = 500;
 
 /** The Master takes part in team work without being a member of the team. */
 const MASTER = "master";
@@ -211,14 +221,19 @@ export class TeamExecution {
         capabilities: probe.capabilities,
         usage: probe.usage,
         // The user already chose this agent as the Master.
-        allowExperimental: isMaster,
+        allowExperimental: isMaster || snap.allowExperimental,
       });
       if (!check.ok) throw new Error(check.reason);
       await adapter.start({ cwd, readOnly: true, model: member.model });
       if (this.snapshot().masterEpoch !== snap.masterEpoch) throw new Error("Stale Master");
+      const reads = projectCopy !== undefined && probe.capabilities.canReadProject !== false;
+      const context = [
+        ...(reads ? [] : ["Use only the supplied context. Do not invoke tools."]),
+        ...(projectCopy && !reads ? [describeProject(projectCopy)] : []),
+      ].join("\n");
       const result = await adapter.send(
         {
-          prompt: `You are ${instanceId} (${member.role}). ${duties ? `${duties}\n` : ""}${projectCopy ? "" : "Use only the supplied context. Do not invoke tools."}\n${prompt}`,
+          prompt: `You are ${instanceId} (${member.role}). ${duties ? `${duties}\n` : ""}${context}\n${prompt}`,
           timeoutMs: MEMBER_TIMEOUT_MS,
         },
         (ev) => {
@@ -316,15 +331,16 @@ export class TeamExecution {
 
   async plan(goal: string): Promise<PlanValidationResult> {
     const snap = this.snapshot();
-    const planner =
-      snap.team.find((m) => memberMode(m) === "plan" && m.status !== "unavailable") ??
-      snap.team.find((m) => m.provider === snap.masterProvider);
     if (snap.team.length === 0) throw new Error("Form a team with /dev first");
+    const planners = snap.team.filter(
+      (m) => memberMode(m) === "plan" && m.capabilities.canReadProject !== false && m.status !== "unavailable",
+    );
+    const able = implementers(snap.team);
+    if (able.length === 0) throw new Error(NO_IMPLEMENTER);
 
     const tasks = this.planner.listTasks();
     // The tasks this plan is about to replace, in case the goal is a change to them.
     const unstarted = tasks.filter((t) => ["pending", "queued", "failed", "paused"].includes(t.status));
-    const able = implementers(snap.team);
     const input = {
       goal,
       members: able.map((m) => ({ instanceId: m.instanceId, role: m.role, duties: memberDuties(m).summary })),
@@ -341,28 +357,66 @@ export class TeamExecution {
         : {}),
     };
 
-    const response = await this.withProjectCopy((copy) =>
-      this.ask(
-        planner?.instanceId ?? MASTER,
-        `${planInstructions(testCommand(this.workspace.projectRoot).label)}\n${JSON.stringify(input)}`,
-        { phase: "planning", detail: goal },
-        copy,
-      ),
-    );
+    const write = async (context: object) => {
+      const response = await this.withProjectCopy((copy) =>
+        this.ask(
+          planners[0]?.instanceId ?? MASTER,
+          `${planInstructions(testCommand(this.workspace.projectRoot).label)}\n${JSON.stringify({ ...input, ...context })}`,
+          { phase: "planning", detail: goal },
+          copy,
+        ),
+      );
+      const reply = parseAgentJson(response);
+      return {
+        overview: typeof reply.plan === "string" ? reply.plan.trim() : "",
+        tasks: readTasks(reply.tasks, able.map((m) => m.instanceId)),
+      };
+    };
 
-    const reply = parseAgentJson(response);
-    const proposal = readTasks(reply.tasks, able.map((m) => m.instanceId));
-    const result = this.planner.proposeAndValidatePlan(proposal, { replaceUnstarted: true });
+    let plan = await write({});
+    const comments = await this.commentsOn(planners.slice(1).map((m) => m.instanceId), goal, plan);
+    if (comments.length > 0) {
+      try {
+        plan = await write({ draft: plan, comments });
+      } catch {
+        this.snapshot(); // Ends here when the user cancelled. Otherwise the first plan still stands.
+      }
+    }
+    const result = this.planner.proposeAndValidatePlan(plan.tasks, { replaceUnstarted: true });
     if (result.ok) {
       // Saved even when empty, so that an earlier plan is never taken for this one.
       this.store.saveArtifact({
         sessionId: this.sessionId,
         kind: "plan",
-        content: typeof reply.plan === "string" ? reply.plan.trim() : "",
+        content: plan.overview,
         artifactsDir: join(this.workspace.projectRoot, ".kynro", "artifacts"),
       });
     }
     return result;
+  }
+
+  /** Asks the other planners about a plan. One that cannot answer does not hold up the rest. */
+  private async commentsOn(planners: readonly string[], goal: string, draft: object) {
+    const all = await Promise.all(
+      planners.map(async (from) => {
+        try {
+          const response = await this.withProjectCopy((copy) =>
+            this.ask(
+              from,
+              `${COMMENT_INSTRUCTIONS}\n${JSON.stringify({ goal, draft })}`,
+              { phase: "commenting", detail: "Checking the plan" },
+              copy,
+            ),
+          );
+          const { comments } = parseAgentJson(response);
+          return typeof comments === "string" && comments.trim() ? [{ from, comments: comments.trim() }] : [];
+        } catch {
+          this.snapshot();
+          return [];
+        }
+      }),
+    );
+    return all.flat();
   }
 
   /** Gives the Master a request from the user. It answers, or returns a goal for the planner. */
@@ -488,6 +542,10 @@ export class TeamExecution {
       throw new Error("Task dependencies still require verification");
     }
     const author = task.ownerInstanceId;
+    const owner = snap.team.find((m) => m.instanceId === author);
+    if (owner && implementers([owner]).length === 0) {
+      throw new Error(`${author} no longer writes code. Give ${taskId} to someone else with /assign.`);
+    }
     const targets = task.claimedPaths.length ? task.claimedPaths : paths;
     if (!targets.length) throw new Error("Provide target paths with /run <taskId> <paths...>");
     if (tasks.some((t) => t.status === "running" && t.ownerInstanceId === author)) {
@@ -693,6 +751,18 @@ export class TeamExecution {
       ...(result.verified ? { appliedPaths: diff.changes.map((change) => change.path) } : {}),
     };
   }
+}
+
+/** For an agent that cannot open files. */
+function describeProject(copy: string): string {
+  const listed = runGit(copy, ["ls-files"]);
+  const files = listed.ok ? listed.stdout.split("\n").filter(Boolean) : [];
+  const more = files.length > MAX_LISTED_FILES ? `\n…and ${files.length - MAX_LISTED_FILES} more` : "";
+  const manifest = join(copy, "package.json");
+  return [
+    `You cannot open files, whatever is said below. The project has these files:\n${files.slice(0, MAX_LISTED_FILES).join("\n") || "(none)"}${more}`,
+    ...(existsSync(manifest) ? [`package.json:\n${readFileSync(manifest, "utf8").slice(0, 4000)}`] : []),
+  ].join("\n");
 }
 
 /** Checks the tasks a planner proposed. Tasks given to someone who does not implement are shared out instead. */

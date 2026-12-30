@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AgentBar, canUseAltScreen, CommandMenu, Composer, drawBox, KeyParser, PromptHistory, renderApprovalCard,
-  nextStep, Picker, pickReviewer, reviewCommands, teamPicker, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
+  nextStep, Picker, pickReviewer, reviewCommands, addMemberPicker, memberRolePicker, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
   type GuideAction, type InputEvent,
 } from "./index.js";
 import { agentStatus, welcomeLines } from "./tui/navigation.js";
-import type { TaskNode, TeamMember } from "@kynro/protocol";
+import { AGENT_ROLES, type TaskNode, type TeamMember } from "@kynro/protocol";
 
 test("KeyParser reassembles split escapes, UTF-8 and pastes", () => {
   const bytes = Buffer.from("中\x1b[A\x1b[200~line 1\nline 2\r\x1b[201~\x1b[<64;5;5M\r", "utf8");
@@ -259,22 +259,80 @@ test("nextStep follows a plan from running to review, fixes and completion", () 
   assert.match(nextStep(team, [task("a", "verified", "codex#1")])!.picker!.title, /verified and applied/);
 });
 
-test("teams have a planner, implementer and reviewer, and reviewers review first", () => {
-  const probe = (provider: string, tier = "primary", available = true) =>
-    ({ provider, available, binaryFound: true, capabilities: { tier } }) as Parameters<typeof teamPicker>[0][number];
-  const snap = (masterProvider: string) =>
-    ({ masterProvider, allowedProviders: ["codex", "agy", "claude"] }) as Parameters<typeof teamPicker>[1];
-  const firstTeam = (...args: Parameters<typeof teamPicker>) => {
-    const action = teamPicker(...args).options[0]!.value;
-    const start = action.type === "pick" ? action.picker.options[0]!.value : null;
-    return start?.type === "commands" ? start.commands[0] : null;
-  };
-  const all = [probe("codex"), probe("agy"), probe("claude", "experimental")];
-  assert.equal(firstTeam(all, snap("codex")), "/dev codex:planner codex:implementer agy:reviewer");
-  assert.equal(firstTeam(all, snap("claude")), "/dev codex:planner codex:implementer agy:reviewer");
-  assert.equal(firstTeam([probe("agy")], snap("agy")), "/dev agy:planner agy:implementer agy:reviewer");
-  assert.equal(teamPicker([probe("codex", "primary", false)], snap("codex")).options.length, 1, "only a custom team is left");
+test("a team is put together member by member, or started from a template", () => {
+  const probe = (provider: string, extra: object = {}, available = true) =>
+    ({ provider, available, binaryFound: true, capabilities: { tier: "primary", ...extra } }) as Probe;
+  type Probe = Parameters<typeof addMemberPicker>[1][number];
+  const snap = (masterProvider: string, allowExperimental = true) =>
+    ({ masterProvider, allowExperimental, allowedProviders: ["codex", "agy", "claude"] }) as Parameters<typeof addMemberPicker>[2];
+  const claude = probe("claude", { tier: "experimental", canReadProject: false });
+  const all = [probe("codex"), probe("agy"), claude];
+  const run = (action: GuideAction | undefined) => (action?.type === "commands" ? action.commands[0] : undefined);
+  const recommended = (probes: Probe[], master: string) => run(addMemberPicker([], probes, snap(master)).options[0]!.value);
+  assert.equal(recommended(all, "codex"), "/dev codex:planner codex:implementer agy:reviewer");
+  assert.equal(recommended(all, "claude"), "/dev codex:planner claude:implementer codex:reviewer", "only an agent that can read plans");
+  assert.equal(recommended([probe("agy")], "agy"), "/dev agy:planner agy:implementer agy:reviewer");
+  assert.equal(recommended([claude], "claude"), "/dev claude:implementer claude:reviewer");
+  assert.deepEqual(
+    addMemberPicker([], [probe("codex", {}, false)], snap("codex")).options.map((o) => o.label), ["Connect an agent", "codex"]);
+  assert.match(addMemberPicker([], all, snap("codex", false)).options.at(-1)!.disabled!, /allow-experimental/);
 
+  // Agent, then role, then the next member. The team can start once somebody writes code.
+  const roles = [...AGENT_ROLES, { role: "critic", mode: "review", summary: "Look for clutter", custom: true }] as const;
+  const models = new Map([["codex", [{ id: "big-1", name: "Big One" }]]]);
+  const menu = (spec: ReturnType<typeof addMemberPicker>) => new Picker(spec);
+  const type = (picker: Picker<GuideAction>, text: string) => picker.onInput({ type: "text", text } as InputEvent);
+  const press = (picker: Picker<GuideAction>, name: string) => picker.onInput({ type: "key", name } as InputEvent);
+  const picked = (picker: Picker<GuideAction>) => {
+    const result = press(picker, "enter");
+    assert.equal(result.type, "picked");
+    return (result as Extract<typeof result, { type: "picked" }>).value;
+  };
+  const first = menu(addMemberPicker([], all, snap("codex"), models));
+  type(first, "big");
+  assert.deepEqual(picked(first), { type: "memberRole", team: [], member: { provider: "codex", model: "big-1" } });
+
+  const role = menu(memberRolePicker([], { provider: "codex", model: "big-1" }, roles));
+  type(role, "crit");
+  const critic = picked(role) as Extract<GuideAction, { type: "addMember" }>;
+  assert.deepEqual(critic.team, [{ provider: "codex", model: "big-1", role: "critic", roleMode: "review" }]);
+  const alone = addMemberPicker(critic.team, all, snap("codex"));
+  assert.match(alone.options[0]!.disabled!, /implementer/);
+  assert.equal(new Picker(alone).selected?.label, "codex · Default");
+
+  // Tab turns on Plan mode and keeps what was typed.
+  const second = menu(memberRolePicker(critic.team, { provider: "agy" }, roles));
+  type(second, "implementer");
+  assert.equal(second.selected?.label, "implementer", "a name comes before a mention in a description");
+  press(second, "tab");
+  assert.match(second.spec.note!, /Plan mode/);
+  const planned = picked(second) as Extract<GuideAction, { type: "addMember" }>;
+  assert.equal(planned.team[1]!.mode, "plan");
+  assert.ok(addMemberPicker(planned.team, all, snap("codex")).options[0]!.disabled, "Plan mode writes no code");
+  const team = [...planned.team, { provider: "agy", role: "backend" }];
+  const start = addMemberPicker(team, all, snap("codex")).options[0]!;
+  assert.equal(start.label, "Start with 3 members");
+  assert.equal(run(start.value), "/dev codex/big-1:critic agy:implementer:plan agy:backend");
+
+  // A name that is not in the list becomes a new role.
+  const own = menu(memberRolePicker([], { provider: "codex" }, roles));
+  type(own, "Data base");
+  assert.equal(own.selected?.label, 'Create role "data-base"');
+  const work = picked(own) as Extract<GuideAction, { type: "pick" }>;
+  const created = work.picker.options[0]!.value as Extract<GuideAction, { type: "commands" }>;
+  assert.match(created.commands[0]!, /^\/role add data-base implement You are the data-base of this team/);
+  assert.deepEqual(created.then, { type: "addMember", team: [{ provider: "codex", role: "data-base", roleMode: "implement" }] });
+  const bad = menu(memberRolePicker([], { provider: "codex" }, roles));
+  type(bad, "9lives");
+  assert.equal(press(bad, "enter").type, "blocked");
+
+  // An agent that cannot read the project is never offered to plan.
+  const blind = memberRolePicker([], { provider: "claude" }, roles, false);
+  assert.equal(blind.tab, undefined);
+  assert.match(blind.options.find((o) => o.label === "planner")!.disabled!, /cannot read the project/);
+});
+
+test("reviewers review first", () => {
   const member = (instanceId: string, role: string) =>
     ({ instanceId, provider: instanceId.split("#")[0], role, status: "ready" }) as TeamMember;
   const team = [member("agy#1", "planner"), member("codex#1", "implementer"), member("codex#2", "reviewer")];

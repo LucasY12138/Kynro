@@ -79,6 +79,12 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
         s.expect(b"Describe a task")
         assert s.out.index(ENTER) < s.out.index(b"KYNRO")
         s.expect(b"64% left")
+        if scenario in ("team", "plan"):
+            git = lambda *a: subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], check=True, capture_output=True)
+            git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "x")
+            s.send(b"/quit\r"); s.finish(); s = Session(root); s.expect(b"64% left")  # reopen as a Git project
+            exists = lambda name: pathlib.Path(root, name).exists()
+        choose = s.choose
         if scenario == "quit":
             # Three pasted lines form one prompt and wait for Enter.
             s.send(b"\x1b[200~one\ntwo\nthree\x1b[201~"); time.sleep(.3); s.pump(.1)
@@ -112,8 +118,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             mark = s.send(b"\x09"); s.expect(b"/resume [sessionId]", mark)
             mark = s.send(b"\r"); s.expect(b"No previous sessions", mark)
             mark = s.send(b"/modle\r"); s.expect(b"Did you mean /model?", mark)
-            mark = s.send(b"/de\r"); s.expect(b"What are you working on?", mark)
-            s.expect(b"Recommended", mark)
+            mark = s.send(b"/de\r"); s.expect(b"Member 1: which agent and model?", mark)
+            s.expect(b"Recommended team", mark)
             assert b"enter send" not in s.out[mark:]
             mark = s.send(b"\x1b"); s.expect(b"Describe a task", mark)
             assert not re.search(rb"\x1b\[(38|48);[0-9;]+m", s.out)
@@ -159,28 +165,28 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             mark = s.send(b"\r"); s.expect(b"Switched Master to codex/small-1", mark)
             s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "team":
-            git = lambda *a: subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], check=True, capture_output=True)
-            git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "x")
-            s.send(b"/quit\r"); s.finish(); s = Session(root); s.expect(b"64% left")  # reopen as a Git project
-            exists = lambda name: pathlib.Path(root, name).exists()
-            choose = s.choose
-            mark = s.send(b"/dev\r"); s.expect(b"What are you working on?", mark)
-            choose(b"\r", b"Which models should the team use?")
-            choose(b"2", b"Agent and model for the planner (1 of 3)")
-            choose(b"small", b"clear filter"); choose(b"\r", b"for the implementer (2 of 3)")
-            # Esc goes back one member without losing the team.
-            choose(b"\x1b", b"planner (1 of 3)")
-            choose(b"small", b"clear filter"); choose(b"\r", b"implementer (2 of 3)")
-            # A role can also move to another provider.
-            choose(b"flash", b"clear filter"); choose(b"\r", b"reviewer (3 of 3)")
-            choose(b"codex", b"clear filter")
-            mark = choose(b"\r", b"Review your team")
+            mark = s.send(b"/dev\r"); s.expect(b"Member 1: which agent and model?", mark)
+            choose(b"small", b"clear filter"); choose(b"\r", b"Member 1: which role?")
+            # Esc goes back one step.
+            choose(b"\x1b", b"Member 1: which agent and model?")
+            choose(b"small", b"clear filter"); choose(b"\r", b"Member 1: which role?")
+            mark = choose(b"\r", b"Member 2: which agent and model?")
+            s.expect(b"nobody writes code yet", mark)
+            choose(b"flash", b"clear filter"); choose(b"\r", b"Member 2: which role?")
+            choose(b"implementer", b"clear filter"); mark = choose(b"\r", b"Member 3: which agent and model?")
+            s.expect(b"Start with 2 members", mark)
+            choose(b"codex", b"clear filter"); choose(b"\r", b"Member 3: which role?")
+            choose(b"reviewer", b"clear filter"); mark = choose(b"\r", b"Member 4: which agent and model?")
             s.expect(b"agy/flash-1", mark)
             mark = choose(b"\r", b"What should the Master have the team do?")
             assert b"/dev codex/small-1:planner agy/flash-1:implementer codex:reviewer" in s.out[mark:]
             mark = s.send(b"/team\r"); s.expect(b"Which member do you want to change?", mark)
             choose(b"1", b"Change codex#1")
-            choose(b"2", b"Plan mode"); choose(b"\x1b", b"Change "); choose(b"\x1b", b"Which member"); choose(b"\x1b", b"Describe a task")
+            choose(b"2", b"Which role should codex#1 have?"); choose(b"\x1b", b"Change "); choose(b"\x1b", b"Which member"); choose(b"\x1b", b"Describe a task")
+            s.send(b"/quit\r"); assert s.finish() == 0
+        elif scenario == "plan":
+            mark = s.send(b"/dev codex:planner agy:implementer codex:reviewer\r"); s.expect(b"What should the Master have the team do?", mark)
+            choose(b"\x1b", b"Describe a task")
             mark = s.send(b"/plan\r"); s.expect(b"What should the Master have the team do?", mark)
             mark = choose(b"make two files\r", b"The plan has 2 tasks. Run it?")
             assert b"The planner starts now" in s.out[mark:], "the Master hands the request to the planner"
@@ -206,17 +212,25 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             mark = s.send(b"/solo hello\r"); s.expect(b"DONE", mark)
             s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "roles":
-            choose = s.choose
             # A role made here can be given to a member of a team built role by role.
             mark = s.send(b"/role\r"); s.expect(b"Your roles", mark)
             choose(b"\r", b"How should the new role work?"); choose(b"\r", b"Name the role")
             choose(b"writer: Write clear documentation\r", b"Saved role writer (implement)")
-            mark = s.send(b"/dev\r"); s.expect(b"What are you working on?", mark)
-            choose(b"5", b"Which role should the first member have?")
-            choose(b"2", b"Add another member?"); choose(b"\x1b[A", b"Write clear documentation")
-            choose(b"\r", b"So far: designer + writer"); choose(b"\r", b"Which models should the team use?")
+            mark = s.send(b"/dev\r"); s.expect(b"Member 1: which agent and model?", mark)
+            choose(b"codex", b"clear filter"); choose(b"\r", b"Member 1: which role?")
+            choose(b"writer", b"Write clear documentation"); choose(b"\r", b"Member 2: which agent and model?")
+            # Tab puts a member in Plan mode, whatever its role.
+            choose(b"agy", b"clear filter"); choose(b"\r", b"Member 2: which role?")
+            choose(b"\t", b"Plan mode: only plans"); choose(b"backend", b"clear filter")
+            mark = choose(b"\r", b"Member 3: which agent and model?"); s.expect(b"backend, Plan mode", mark)
+            # A name that is not in the list becomes a new role.
+            choose(b"codex", b"clear filter"); choose(b"\r", b"Member 3: which role?")
+            choose(b"db admin", b'Create role "db-admin"'); choose(b"\r", b"How should the db-admin work?")
+            mark = choose(b"2", b"Member 4: which agent and model?"); assert b"Saved role db-admin (review)" in s.out[mark:]
             mark = choose(b"\r", b"What should the Master have the team do?")
-            assert b"/dev codex:designer codex:writer" in s.out[mark:]
+            assert b"/dev codex:writer agy:backend:plan codex:db-admin" in s.out[mark:]
+            mark = s.send(b"/team\r"); s.expect(b"Which member do you want to change?", mark)
+            choose(b"2", b"Change agy#1"); choose(b"3", b"agy#1 works normally as backend")
             s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "sigterm":
             s.proc.send_signal(signal.SIGTERM); s.finish()

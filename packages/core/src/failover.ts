@@ -27,7 +27,6 @@ export class FailoverManager {
   private readonly sessionId: string;
   private readonly maxFailovers: number;
   private readonly maxHealthRetries: number;
-  private readonly allowExperimental: boolean;
   private failoverCount = 0;
 
   constructor(opts: {
@@ -37,7 +36,6 @@ export class FailoverManager {
     sessionId: string;
     maxFailovers?: number;
     maxHealthRetries?: number;
-    allowExperimental?: boolean;
   }) {
     this.store = opts.store;
     this.core = opts.core;
@@ -45,7 +43,6 @@ export class FailoverManager {
     this.sessionId = opts.sessionId;
     this.maxFailovers = opts.maxFailovers ?? 3;
     this.maxHealthRetries = opts.maxHealthRetries ?? 2;
-    this.allowExperimental = opts.allowExperimental ?? false;
   }
 
   /**
@@ -129,7 +126,7 @@ export class FailoverManager {
         provider: candidate,
         capabilities: probe.capabilities,
         usage: probe.usage,
-        allowExperimental: this.allowExperimental,
+        allowExperimental: snap.allowExperimental,
       });
 
       if (!eligibility.ok) {

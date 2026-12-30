@@ -1,14 +1,14 @@
 import { parseRole } from "./roles.js";
-import type { AgentRole, ParsedCliCommand, ProviderId } from "./types.js";
+import type { AgentRole, MemberMode, ParsedCliCommand, ProviderId } from "./types.js";
 
 export interface ParsedDevArgs {
-  specs: Array<{ provider: ProviderId; role?: AgentRole; model?: string; priority: number }>;
+  specs: Array<{ provider: ProviderId; role?: AgentRole; mode?: MemberMode; model?: string; priority: number }>;
   noTerminal: boolean;
 }
 
 /**
  * Parses `/dev` arguments flexibly, supporting both `codex:planner` and `codex: planner`
- * (with spaces around `:`), a model as in `codex/gpt-x:planner`, plus optional `--no-terminal` flag.
+ * (with spaces around `:`), a model as in `codex/gpt-x:planner`, a mode as in `codex:backend:plan`, plus optional `--no-terminal` flag.
  */
 export function parseDevArgs(args: readonly string[]): ParsedDevArgs {
   let noTerminal = false;
@@ -47,7 +47,7 @@ export function parseDevArgs(args: readonly string[]): ParsedDevArgs {
       });
     } else {
       const { provider, model } = parseProviderModelTarget(token.slice(0, colonIdx));
-      const rawRole = token.slice(colonIdx + 1).trim().toLowerCase();
+      const [rawRole = "", mode] = token.slice(colonIdx + 1).toLowerCase().split(":").map((s) => s.trim());
       if (!provider) continue;
       const role = rawRole
         ? (parseRole(rawRole) ?? (rawRole as AgentRole)) // The planner reports unknown roles.
@@ -55,6 +55,7 @@ export function parseDevArgs(args: readonly string[]): ParsedDevArgs {
       specs.push({
         provider,
         ...(role ? { role } : {}),
+        ...(mode ? { mode: mode as MemberMode } : {}), // The planner reports unknown modes.
         ...(model ? { model } : {}),
         priority: idx + 1,
       });
