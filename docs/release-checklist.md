@@ -15,12 +15,16 @@
 
 - [x] **macOS arm64**: `codex` (0.180.0) & `agy` (1.6.5) official logins verified without API keys; bidirectional relay & MCP tool calls verified in Phase 0; `kynro doctor` verified in Phase 1.
 - [ ] **Linux x64/arm64**: Execute native login probe (`kynro doctor`) and bidirectional verification on an authorized Linux test account before removing `-beta` pre-release tag.
+- [ ] **Claude Code default**: Claude Code is allowed by default since the team workflow (`allow-experimental on`). Confirm its third-party terms before publishing, or turn the default off again.
+- [ ] **Team workflow with real models**: Automated tests use scripted agents. In an empty folder, form a team and ask for "a chat app that connects to a database". Check that the Master asks which database, the installation waits for approval, the work gets reviewed, and the report is correct.
 - [ ] **Provider Terms & Billing Re-check**: Confirm Codex App Server, Antigravity ACP Section 6, and Claude Code third-party distribution terms immediately prior to publishing to npm.
 
 ## 3. Rollback & Known Limitations
 
 - **Rollback**: `npm install -g kynro@<previous-tag>` and restore `.kynro/kynro.db.bak.<timestamp>` if schema changed.
 - **Known Limitations**:
-  - Claude Code remains `experimental` (high-risk edits/commands disabled by default) pending third-party subscription terms verification.
+  - Claude Code remains `experimental` (direct edits/commands disabled) pending third-party subscription terms verification.
   - Git worktrees isolate writes only; OS-level read sandboxing around arbitrary third-party native CLIs is tracked as a security hardening prerequisite for repositories containing mixed-sensitivity secrets.
+  - Teams test with Node only. Test scripts other than `node --test` run without a sandbox, with the user's permissions.
+  - Teams install new packages with npm only; projects on pnpm, Yarn or Bun add them by hand.
   - Native Windows support, split-pane TUI, web/mobile remote control, and plugin marketplace are explicitly deferred post-beta.

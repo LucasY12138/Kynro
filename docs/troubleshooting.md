@@ -14,7 +14,7 @@
 - Kynro preflights every switch before changing `master_epoch`. If rejected, the previous Master stays active.
 - Common reasons:
   - Provider is not in `allowedProviders`: run `/settings allow-provider <provider>`
-  - Provider is marked `experimental` (e.g., `claude`): run `/settings allow-experimental on` if you have verified terms and want experimental usage
+  - Provider is marked `experimental` (e.g., `claude`) and `allow-experimental` was turned off: run `/settings allow-experimental on`
   - Overage risk while `forbidExtraCost` is enabled: verify your provider billing settings or toggle `/settings forbid-extra-cost off` explicitly
 
 ## `Database entered read-only recovery mode`
@@ -29,7 +29,20 @@
 
 ## Non-Git directory
 
-- Multi-agent parallel worktrees require a Git repository with at least one commit. In non-Git folders, Kynro automatically restricts execution to single-agent or read-only mode.
+- Teams require a Git repository with at least one commit. `/dev` offers to set it up, or run `/dev --init-git`. It makes an empty first commit and commits none of your files.
+
+## The team stopped before it was done
+
+- **Three attempts failed**: the menu shows the last reason. Explain what to fix, or give the task to somebody else. `/run --all` continues with a new set of attempts.
+- **`Waiting for your approval`**: the plan needs npm packages. Press `y` to install them, or `n` to decide what to do instead. `/approvals` shows the request again.
+- **`This project uses pnpm`** (or Yarn, or Bun): add the packages it names yourself, then `/run --all`.
+- **You pressed `Esc`**: `/run --all` continues where the team stopped.
+- **`Nobody on this team writes code`**: every member is in Plan mode, or only plans or reviews. Change one with `/team`.
+
+## Tests pass for you but fail in a team
+
+- The tests run in a copy of your project. Ignored files, `.env` and untracked files over 1 MB are not in it.
+- Tests that run through `node --test` cannot write files, read outside the copy and `node_modules`, or start programs. Node 25 and later also block the network. A different `test` script in `package.json`, such as Vitest or Jest, has no such limits.
 
 ## Selecting text or scrolling in full-screen mode
 
