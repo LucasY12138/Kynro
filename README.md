@@ -138,17 +138,19 @@ kynro --session sess_xxxxxxxx
 
 ```text
 kynro> Fix the off-by-one bug in src/auth.ts and run unit tests
-kynro> /model agy/gemini-2.5-pro
+kynro> /model
 kynro> Review the auth fix and check boundary edge cases
 kynro> /model codex
 kynro> /usage
 ```
 
-Every `/model` switch runs a preflight check (login status, project `allowedProviders`, capability matrix, and budget/overage guard). If preflight fails, your current Master stays active and unchanged.
+`/model` on its own opens a menu of your signed-in agents and the models each account offers; `/model <provider>/<model>` switches directly. Every switch runs a preflight check (login status, project `allowedProviders`, capability matrix, and budget/overage guard). If preflight fails, your current Master stays active and unchanged.
 
 ### 4. Multi-Agent Team (`/dev`), DAG Planning & Cross-Review
 
-Launch an isolated team—including multiple instances of the same provider (`codex#1`, `codex#2`) or mixed providers:
+In full screen you only need `/dev`: choose a team and, if you like, a model for each member, describe the goal, and Kynro then offers each next step as a menu (run, view, change, reassign, review or discard). `Esc` closes a menu and `/tasks` reopens it. In inline mode, Kynro prints the next command instead.
+
+The same steps as commands. Launch an isolated team—including multiple instances of the same provider (`codex#1`, `codex#2`) or mixed providers:
 
 ```text
 kynro> /dev codex:backend agy:frontend
@@ -215,7 +217,7 @@ kynro --session <sessionId>
 | --- | --- |
 | **Diagnostics & Auth** | `/help`, `/doctor`, `/connect [provider]`, `/status`, `/usage` |
 | **Master & Settings** | `/model [provider[/model]]`, `/settings [forbid-extra-cost on\|off \| allow-experimental on\|off \| allow-provider <name>]` |
-| **Team & Planning** | `/dev [provider[:role] ...]`, `/agents`, `/team role <instanceId> <role>`, `/plan [login\|<task>]`, `/assign <taskId> <instanceId>`, `/tasks` |
+| **Team & Planning** | `/dev [provider[/model][:role] ...]`, `/agents`, `/team [model\|role <instanceId> <value>]`, `/plan [--auto <goal>\|--discard\|login\|<task>]`, `/assign <taskId> <instanceId>`, `/tasks` |
 | **Messaging & Review** | `/chat <instanceId> <msg>`, `/broadcast <msg>`, `/discuss <topic>`, `/review <taskId> <reviewerId>` |
 | **Approvals & Lifecycle** | `/approve <id>`, `/deny <id> [reason]`, `/background [minutes] --confirm`, `/resume [sessionId]`, `/stop`, `/quit` |
 

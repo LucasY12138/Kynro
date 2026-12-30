@@ -11,13 +11,13 @@ const VALID_ROLES = new Set<AgentRole>([
 ]);
 
 export interface ParsedDevArgs {
-  specs: Array<{ provider: ProviderId; role?: AgentRole; priority: number }>;
+  specs: Array<{ provider: ProviderId; role?: AgentRole; model?: string; priority: number }>;
   noTerminal: boolean;
 }
 
 /**
  * Parses `/dev` arguments flexibly, supporting both `codex:planner` and `codex: planner`
- * (with spaces around `:`), plus optional `--no-terminal` flag.
+ * (with spaces around `:`), a model as in `codex/gpt-x:planner`, plus optional `--no-terminal` flag.
  */
 export function parseDevArgs(args: readonly string[]): ParsedDevArgs {
   let noTerminal = false;
@@ -48,12 +48,14 @@ export function parseDevArgs(args: readonly string[]): ParsedDevArgs {
     const token = tokens[idx]!;
     const colonIdx = token.indexOf(":");
     if (colonIdx === -1) {
+      const { provider, model } = parseProviderModelTarget(token);
       specs.push({
-        provider: token.toLowerCase() as ProviderId,
+        provider,
+        ...(model ? { model } : {}),
         priority: idx + 1,
       });
     } else {
-      const provider = token.slice(0, colonIdx).trim().toLowerCase() as ProviderId;
+      const { provider, model } = parseProviderModelTarget(token.slice(0, colonIdx));
       const rawRole = token.slice(colonIdx + 1).trim().toLowerCase();
       if (!provider) continue;
       const role = rawRole
@@ -62,6 +64,7 @@ export function parseDevArgs(args: readonly string[]): ParsedDevArgs {
       specs.push({
         provider,
         ...(role ? { role } : {}),
+        ...(model ? { model } : {}),
         priority: idx + 1,
       });
     }

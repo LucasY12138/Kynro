@@ -1,4 +1,4 @@
-import type { ProviderCapabilities, UsageReading } from "@kynro/protocol";
+import type { ModelInfo, ProviderCapabilities, UsageReading } from "@kynro/protocol";
 import { evaluateCapabilities, getConnectGuidance } from "./capabilities.js";
 import { runSafeCli, spawnJsonRpcChannel, type JsonRpcChannel } from "./env.js";
 import type {
@@ -371,21 +371,51 @@ export class CodexAdapter implements AgentAdapter {
     }
   }
 
-  async readUsage(): Promise<UsageReading> {
-    const shared = this.channel && !this.channel.isClosed ? this.channel : null;
-    let ch = shared;
+  /** Uses the running session's process, or a temporary one that is closed afterwards. */
+  private async withChannel<T>(use: (ch: JsonRpcChannel) => Promise<T>): Promise<T> {
+    if (this.channel && !this.channel.isClosed) return use(this.channel);
+    const ch = spawnJsonRpcChannel(this.binary, CODEX_ARGS, { cwd: this.defaultCwd, protocol: "jsonrpc" });
     try {
-      if (!ch) {
-        ch = spawnJsonRpcChannel(this.binary, CODEX_ARGS, { cwd: this.defaultCwd, protocol: "jsonrpc" });
-        await ch.request("initialize", { clientInfo: CLIENT_INFO }, 20000);
-        ch.send({ method: "initialized" });
-      }
-      return parseCodexUsage(await ch.request("account/rateLimits/read", {}));
+      await ch.request("initialize", { clientInfo: CLIENT_INFO }, 20000);
+      ch.send({ method: "initialized" });
+      return await use(ch);
+    } finally {
+      await ch.close();
+    }
+  }
+
+  async readUsage(): Promise<UsageReading> {
+    try {
+      return await this.withChannel(async (ch) => parseCodexUsage(await ch.request("account/rateLimits/read", {})));
     } catch {
       return unknownUsage("codex", "Unable to read Codex rate limits");
-    } finally {
-      if (ch && !shared) await ch.close();
     }
+  }
+
+  async listModels(): Promise<ModelInfo[]> {
+    return this.withChannel(async (ch) => {
+      const models: ModelInfo[] = [];
+      let cursor: string | null = null;
+      // Bounded in case a server keeps returning a cursor.
+      for (let page = 0; page < 10; page++) {
+        const res = (await ch.request("model/list", cursor ? { cursor } : {})) as {
+          data?: Array<{ model: string; displayName?: string; description?: string; hidden?: boolean; isDefault?: boolean }>;
+          nextCursor?: string | null;
+        };
+        for (const m of res.data ?? []) {
+          if (m.hidden) continue;
+          models.push({
+            id: m.model,
+            name: m.displayName || m.model,
+            ...(m.description ? { description: m.description } : {}),
+            ...(m.isDefault ? { isDefault: true } : {}),
+          });
+        }
+        cursor = res.nextCursor ?? null;
+        if (!cursor) break;
+      }
+      return models;
+    });
   }
 
   async close(): Promise<void> {

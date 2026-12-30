@@ -255,7 +255,7 @@ Check greet.mjs for missed edge cases. Only report; do not change anything.
 /model codex
 ```
 
-Send these one line at a time, waiting for each to finish. If a `/model` switch fails, your current Master stays in place.
+Send these one line at a time, waiting for each to finish. `/model` on its own opens a menu of agents and their available models; type to filter a long list. If a `/model` switch fails, your current Master stays in place.
 
 **Step 4: exit Kynro, check the work and save it**
 
@@ -307,105 +307,78 @@ Team mode therefore suits plain JavaScript or TypeScript logic best today. For P
 
 Stay in `hello-kynro`. Check that `git status` shows no unsaved changes, then run `kynro`.
 
+You type `/dev` once. After that, Kynro shows a menu for every step. Choose with `↑` `↓` and `Enter`, or press a number.
+
 #### Step 1: form a team
 
 ```text
-/dev codex:lead agy:backend
+/dev
 ```
 
-The format is `/dev <AI>:<role>`, separated by spaces. The roles are `lead`, `planner`, `frontend`, `backend`, `reviewer`, `qa` and `general`.
-
-If you only have Codex:
+Choose a team:
 
 ```text
-/dev codex:lead codex:backend
+Who should be on the team?
+❯ 1. codex + agy     Both write, and review each other
+  2. codex ×2 + agy  More in parallel; uses more quota
+  3. codex ×2        One provider; both share its limits
+  4. Custom team     Choose the agents and roles yourself
 ```
 
-The members are then `codex#1` and `codex#2`, so replace `agy#1` with `codex#2` below. Antigravity alone works the same way: `/dev agy:lead agy:backend`.
+Beginners should pick option 1. With one plan, pick the `×2` option so two members can review each other. Only teams you can use are listed.
 
-- **The team must include the current Master**, or automatic planning won't work.
-- On macOS or in tmux, Kynro opens a monitor window for each member. You can allow this if the system asks. To skip it, add `--no-terminal` after `/dev`.
-- A role is a hint to the AI, not a permission limit.
+Next, choose the models:
 
-#### Step 2: give the goal
+- **Default models** uses whatever each AI is set to use. Beginners can just press `Enter`.
+- **Choose for each member** asks for one member at a time. For example, give the planning `lead` a stronger model and the others a faster one that uses less of your limits.
 
-This is **one single instruction**. Paste it and press `Enter`:
+To change this later, type `/team`, pick a member, then **Model** or **Role**. `/model` only changes the model for solo chat, not for team members.
+
+On macOS or in tmux, Kynro opens a monitor window for each member. You can allow this if the system asks.
+
+#### Step 2: enter the goal
+
+The prompt now asks for your goal. Paste this as **one piece of text** and press `Enter`:
 
 ```text
-/plan --auto Build a calculator with JavaScript ES modules, using only Node built-ins. Split it into three tasks: (1) add.mjs exports add(a,b), with tests in add.test.mjs; (2) multiply.mjs exports multiply(a,b), with tests in multiply.test.mjs; (3) calculator.mjs exports calculate(op,a,b), where op is "add" or "multiply", imports the functions from ./add.mjs and ./multiply.mjs, and throws an Error for any other op, with tests in calculator.test.mjs. Tasks 1 and 2 are independent and go to different members; task 3 depends on 1 and 2. The claimedPaths of each task must include its own source and test files. Each task title must state the file names, function signature and behavior.
+Build a calculator with JavaScript ES modules, using only Node built-ins. Split it into three tasks: (1) add.mjs exports add(a,b), with tests in add.test.mjs; (2) multiply.mjs exports multiply(a,b), with tests in multiply.test.mjs; (3) calculator.mjs exports calculate(op,a,b), where op is "add" or "multiply", imports the functions from ./add.mjs and ./multiply.mjs, and throws an Error for any other op, with tests in calculator.test.mjs. Tasks 1 and 2 are independent and go to different members; task 3 depends on 1 and 2. The claimedPaths of each task must include its own source and test files. Each task title must state the file names, function signature and behavior.
 ```
 
-On success you see something like:
+#### Step 3: check and run the plan
 
-```text
-[OK] Plan validated (mode=parallel, waves=[add,multiply] -> [calculator])
-```
+When the lead AI has split the work, you can choose:
 
-This means `add` and `multiply` run together, and `calculator` starts once both are approved. The AI may choose different task IDs, so **use the IDs on your screen in the commands below**.
+| Option | What it does |
+| --- | --- |
+| **Run the plan** | Runs every task that can start now |
+| **View full details** | Shows each task in full, with its owner and files |
+| **Change the plan** | You say what to change and the lead plans again |
+| **Reassign a task** | Changes the owner |
+| **Discard the plan** | Rejects the plan |
+| **Not now** | Decide later |
 
-#### Step 3: check the plan
+Read the task titles in **View full details** first. If they look right, choose **Run the plan**.
 
-```text
-/tasks
-```
+#### Step 4: review and apply
 
-Check three things:
+When the tests pass, the review menu appears:
 
-1. Every task has an owner.
-2. The dependencies (deps) are in the right order.
-3. The task titles are clear, because members rely mainly on the title to know what to do.
+| Option | What it does |
+| --- | --- |
+| **Review and apply all** | Picks other members to review; approved work is written to your project |
+| **View changes** | Shows what changed first |
+| **Choose the reviewer** | Lets you pick the reviewer |
+| **Ask for changes** | Sends your comments to the author, who tries again |
 
-If it isn't right, adjust your request and run `/plan --auto` again. To change an owner:
+If a reviewer asks for changes, choose **Let the author fix it**. Kynro sends the comments to the author and runs the task again. Each task gets at most two reviews. If it still isn't approved, plan it again.
 
-```text
-/assign multiply agy#1
-```
+#### Step 5: continue until done
 
-#### Step 4: run the first batch
+Once `add` and `multiply` are approved, the menu offers to continue with `calculator`. Keep running and reviewing until you see `All 3 tasks verified and applied`.
 
-```text
-/run --ready
-```
+> **Closed the menu?** Type `/tasks` to reopen it. The `next:` hint on the bottom line also shows what comes next. To ask for something else, just start typing and the menu closes.
 
-`--ready` means "run every task that can start now". On success:
-
-```text
-Tests passed for multiply. Run /review multiply <reviewerId>.
-Tests passed for add. Run /review add <reviewerId>.
-```
-
-#### Step 5: cross-review
-
-**The reviewer cannot be the author.** If `codex#1` wrote `add` and `agy#1` wrote `multiply`:
-
-```text
-/review add agy#1
-/review multiply codex#1
-```
-
-Only `verified=true` means approved. The files are now in your project.
-
-`verified=false` means the reviewer wants changes and nothing was written. Pass the comments to the author and try again:
-
-```text
-/chat codex#1 Please revise add based on this review: <paste the comments>
-/run add
-/review add agy#1
-```
-
-Each task gets at most two reviews. If it still isn't approved, make a new plan.
-
-#### Step 6: run the next batch
-
-```text
-/run --ready
-/review calculator agy#1
-/tasks
-```
-
-You are done when every task shows `VERIFIED`. If `agy#1` wrote `calculator`, use `codex#1` as the reviewer instead.
-
-#### Step 7: check it yourself
+#### Step 6: check it yourself
 
 Leave Kynro (`/quit`), then:
 
@@ -418,6 +391,20 @@ git commit -m "Add calculator"
 
 Congratulations, you have finished your first AI team project!
 
+#### Advanced: commands instead of menus
+
+The menus run these commands, and you can type them yourself:
+
+```text
+/dev codex:lead agy:backend
+/plan --auto <goal>
+/tasks
+/run --ready
+/review add agy#1
+```
+
+The format is `/dev <AI>:<role>`, or `/dev <AI>/<model>:<role>` to name a model. The roles are `lead`, `planner`, `frontend`, `backend`, `reviewer`, `qa` and `general`. The team must include the current Master, and a reviewer cannot be the author. Add `--no-terminal` after `/dev` to skip the monitor windows. With `--no-alt-screen` there are no menus; Kynro prints `Next:` and the next command instead.
+
 ### 7.4 Talk to the team
 
 | Purpose | Example |
@@ -426,7 +413,7 @@ Congratulations, you have finished your first AI team project!
 | Tell everyone | `/broadcast All dates are ISO 8601 UTC strings` |
 | Ask for a discussion | `/discuss Should cart totals use integer cents or decimals?` |
 | List members | `/agents` |
-| Change a role | `/team role agy#1 reviewer` |
+| Change a member's model or role | `/team` |
 
 - Messages are only communication and **do not edit files**. Members receive recent messages as context the next time they `/run`.
 - Every message uses some of your limits. `/discuss` lasts up to two rounds, and every member speaks in each round.
@@ -663,12 +650,14 @@ See [Troubleshooting](troubleshooting.md) for more.
 | --- | --- |
 | `/help`, `/status`, `/doctor`, `/usage` | Help, status, diagnostics, limits |
 | `/connect [provider]` | Sign-in steps |
-| `/model [provider[/model]]` | Show or switch the Master |
-| `/dev codex:lead agy:backend` | Form a team |
-| `/agents`, `/team role <member> <role>` | List members, change a role |
+| `/model` | Choose the Master and model from a menu (or `/model provider/model`) |
+| `/dev` | Choose a team from a menu (or `/dev codex:lead agy:backend`) |
+| `/agents` | List members |
+| `/team` | Change a member's model or role from a menu (or `/team model <member> <model>`, `/team role <member> <role>`) |
 | `/plan --auto <goal>` | Let the AI split the work |
 | `/plan <task>` | Create a single task |
-| `/tasks` | Show tasks |
+| `/plan --discard` | Drop every task that is not verified |
+| `/tasks` | Show tasks and open the next-step menu |
 | `/assign <task> <member>` | Change the owner |
 | `/run --ready` | Run all ready tasks |
 | `/run <task> [files...]` | Run or retry one task |

@@ -125,11 +125,13 @@ export function renderHelp(opts?: RenderOptions): string {
     "  /doctor                           Diagnose native CLIs, versions, logins, and capabilities",
     "  /connect [provider]               Show official login instructions and re-check status",
     "  /model [provider[/model]]         Show capabilities or switch active Master (preflight checked)",
-    "  /dev [provider[:role] ...]        Probe and launch isolated multi-agent team",
+    "  /dev [provider[/model][:role] ...] Probe and launch isolated multi-agent team",
     "  /agents                           List active team members, instance IDs, roles, and worktrees",
+    "  /team model <instanceId> <model>  Update a member's model (or 'default')",
     "  /team role <instanceId> <role>    Update team member role (lead/planner/frontend/backend/reviewer/qa)",
     "  /plan [login|custom...]           Create and validate an acyclic task DAG",
     "  /plan --auto <goal>               Ask the Master to propose a task DAG",
+    "  /plan --discard                   Drop every task that is not verified",
     "  /run --ready                      Run ready tasks in parallel across team members",
     "  /assign <taskId> <instanceId>     Assign task and reserve file leases",
     "  /tasks                            Show task DAG, dependencies, owners, status, and evidence",
@@ -186,7 +188,7 @@ export function renderTeam(
               ? style.error(`failed${live?.error ? ` · ${live.error}` : ""}`)
               : style.muted("ready");
       const wt = m.worktreePath ? style.subtle(`  wt:${m.worktreePath.split("/").slice(-1)[0]}`) : "";
-      return `${icon} ${id} ${role} ${statusLabel}${wt}`;
+      return `${icon} ${id} ${role} ${style.muted(m.model ?? "default model")}  ${statusLabel}${wt}`;
     });
     return drawBox(style.brand(style.bold("Active Dev Team")), rows, {
       columns: widthOf(opts),
@@ -197,7 +199,7 @@ export function renderTeam(
   const lines = ["Active Team Members:"];
   for (const m of members) {
     lines.push(
-      `- ${m.instanceId} | provider=${m.provider} | role=${m.role} | status=${m.status} | worktree=${m.worktreePath ?? "none"}`,
+      `- ${m.instanceId} | provider=${m.provider} | role=${m.role} | model=${m.model ?? "default"} | status=${m.status} | worktree=${m.worktreePath ?? "none"}`,
     );
   }
   return lines.join("\n");
@@ -251,6 +253,37 @@ export function renderTasks(tasks: readonly TaskNode[], opts?: RenderOptions): s
     );
   }
   return lines.join("\n");
+}
+
+/** Every task in full: the task list cuts long titles, and members work from the title alone. */
+export function renderTaskDetails(tasks: readonly TaskNode[], opts?: RenderOptions): string {
+  const rows = tasks.flatMap((t, i) => [
+    ...(i > 0 ? [""] : []),
+    `${style.bold(t.id)}  ${style.muted(t.status)}`,
+    t.title,
+    `${style.muted("Owner:")} ${t.ownerInstanceId ?? "unassigned"}`,
+    `${style.muted("Files:")} ${t.claimedPaths.join(", ") || "none named"}`,
+    ...(t.dependsOn.length > 0 ? [`${style.muted("After:")} ${t.dependsOn.join(", ")}`] : []),
+  ]);
+  return drawBox(style.brand(style.bold("Task Details")), rows, { columns: widthOf(opts), wrap: true });
+}
+
+export function renderDiff(diff: string): string {
+  return diff
+    .trimEnd()
+    .split("\n")
+    .map((l) =>
+      /^(diff |index |--- |\+\+\+ )/.test(l)
+        ? style.bold(l)
+        : l.startsWith("@@")
+          ? style.accent(l)
+          : l.startsWith("+")
+            ? style.success(l)
+            : l.startsWith("-")
+              ? style.error(l)
+              : l,
+    )
+    .join("\n");
 }
 
 export function renderReceipts(receipts: readonly MessageReceipt[]): string {

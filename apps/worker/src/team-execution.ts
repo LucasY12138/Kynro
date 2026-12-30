@@ -4,7 +4,7 @@ import { existsSync, realpathSync, mkdtempSync, readFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentAdapter, AdapterRegistry } from "@kynro/adapters";
-import type { SessionEventType } from "@kynro/protocol";
+import type { SessionEventType, TaskDetail } from "@kynro/protocol";
 import { PolicyEngine } from "@kynro/policy";
 import type { SessionStore } from "@kynro/store";
 import { redactText } from "@kynro/store";
@@ -294,7 +294,7 @@ export class TeamExecution {
       )
     )
       throw new Error("Invalid Master task proposal");
-    return this.planner.proposeAndValidatePlan(tasks);
+    return this.planner.proposeAndValidatePlan(tasks, { replaceUnstarted: true });
   }
 
   async runReady() {
@@ -326,6 +326,22 @@ export class TeamExecution {
       ok: results.every((result) => result.ok),
       output: results.map((result) => result.output).join("\n"),
     };
+  }
+
+  show(taskId: string): TaskDetail {
+    const task = this.planner.listTasks().find((t) => t.id === taskId);
+    if (!task) throw new Error(`Task '${taskId}' not found.`);
+    const reviews = this.store.listReviews(this.sessionId, taskId);
+    if (!task.evidence?.diffArtifactId) return { diff: "", reviews };
+    const { diff }: Candidate = JSON.parse(this.store.readArtifact(this.sessionId, task.evidence.diffArtifactId));
+    // `git diff` leaves out untracked files, so new files are written out here.
+    const created = diff.changes
+      .filter((c) => c.content !== null && !diff.unifiedDiff.includes(`+++ b/${c.path}\n`))
+      .map((c) => {
+        const lines = c.content!.replace(/\n$/, "").split("\n").map((l) => `+${l}`);
+        return `--- /dev/null\n+++ b/${c.path}\n${lines.join("\n")}\n`;
+      });
+    return { diff: diff.unifiedDiff + created.join(""), reviews };
   }
 
   private verifiedDiffs(): CollectedDiff[] {

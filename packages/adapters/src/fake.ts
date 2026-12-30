@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ProviderCapabilities, ProviderId, UsageReading } from "@kynro/protocol";
+import type { ModelInfo, ProviderCapabilities, ProviderId, UsageReading } from "@kynro/protocol";
 import { evaluateCapabilities, getConnectGuidance } from "./capabilities.js";
 import type {
   AdapterEvent,
@@ -33,6 +33,7 @@ export interface FakeAdapterOptions {
   canResumeSession?: boolean;
   tierOverride?: ProviderCapabilities["tier"];
   onTurn?: FakeTurnHandler;
+  models?: ModelInfo[];
 }
 
 export class FakeAdapter implements AgentAdapter {
@@ -182,6 +183,10 @@ export class FakeAdapter implements AgentAdapter {
       overageRisk: this.opts.overageRisk ?? "none_known",
       ...(this.opts.windows ? { windows: this.opts.windows } : {}),
     };
+  }
+
+  async listModels(): Promise<ModelInfo[]> {
+    return this.opts.models ?? [];
   }
 
   async close(): Promise<void> {

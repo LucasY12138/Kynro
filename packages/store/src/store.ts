@@ -1177,6 +1177,18 @@ export class SessionStore {
     return this.listTasks(sessionId);
   }
 
+  /** Removes tasks with their dependencies and reviews. Message and event history is kept. */
+  deleteTasks(sessionId: string, taskIds: readonly string[]): void {
+    this.assertWritable();
+    const remove = this.db.prepare("DELETE FROM tasks WHERE session_id = ? AND local_id = ?");
+    for (const id of taskIds) remove.run(sessionId, id);
+  }
+
+  deleteTeamMember(sessionId: string, instanceId: string): void {
+    this.assertWritable();
+    this.db.prepare("DELETE FROM team_members WHERE session_id = ? AND instance_id = ?").run(sessionId, instanceId);
+  }
+
   listTasks(sessionId: string): TaskNode[] {
     if (this.readOnlyRecovery) return [];
     const rows = this.db

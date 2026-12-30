@@ -9,6 +9,28 @@ const windows = (five, week) => [
   { kind: "five_hour", remainingPercent: five, resetsAt: new Date(Date.now() + 3_600_000).toISOString() },
   { kind: "weekly", remainingPercent: week, resetsAt: new Date(Date.now() + 5 * 86_400_000).toISOString() },
 ];
+/** Answers the JSON prompts that team members receive. Task "b" is sent back on its first review. */
+let reviewsOfB = 0;
+function teamReply(prompt) {
+  let input;
+  try { input = JSON.parse(prompt.split("\n").at(-1)); } catch { return null; }
+  let reply;
+  if (input.goal) {
+    const split = input.goal.includes("merge") ? ["c"] : ["a", "b"];
+    reply = { tasks: split.map((id, i) => ({
+      id, title: `write ${id}`, dependsOn: [], claimedPaths: [`${id}.mjs`, `${id}.test.mjs`],
+      ownerInstanceId: input.members[i % input.members.length].instanceId,
+    })) };
+  } else if (input.diffHash) {
+    const again = input.task === "write b" && reviewsOfB++ === 0;
+    reply = { diffHash: input.diffHash, verdict: again ? "changes_requested" : "approved", comments: again ? "Rename it" : "Good" };
+  } else if (input.files) {
+    reply = { files: input.files.map(({ path }) => ({
+      path, content: path.includes("test") ? 'import test from "node:test";\ntest("ok", () => {});\n' : "export default 1;\n",
+    })) };
+  } else return null;
+  return { status: "completed", responseText: JSON.stringify(reply) };
+}
 const registry = new AdapterRegistry();
 registry.register(
   new FakeAdapter({
@@ -16,8 +38,11 @@ registry.register(
     version: "0.180.0",
     remainingPercent: 64,
     windows: windows(64, 91),
+    models: [{ id: "big-1", name: "Big One", isDefault: true }, { id: "small-1", name: "Small One" }],
     onTurn: async (input, { emit, signal }) => {
       const { prompt } = input;
+      const reply = teamReply(prompt);
+      if (reply) return reply;
       if (prompt.includes("approve")) {
         await input.executeTool({ id: "c1", kind: "command_run", command: "git", args: ["commit", "--allow-empty", "-m", "x"] });
         return { status: "completed", responseText: "Asked to commit." };
@@ -39,7 +64,9 @@ registry.register(
     },
   }),
 );
-registry.register(new FakeAdapter({ provider: "agy", version: "1.6.5", remainingPercent: 8, windows: windows(8, 40) }));
+registry.register(new FakeAdapter({ provider: "agy", version: "1.6.5", remainingPercent: 8, windows: windows(8, 40),
+  models: [{ id: "flash-1", name: "Flash One" }],
+  onTurn: async ({ prompt }) => teamReply(prompt) ?? { status: "completed", responseText: "Understood" } }));
 registry.register(new FakeAdapter({ provider: "claude", version: null, available: false }));
 
 const cli = new KynroCli({

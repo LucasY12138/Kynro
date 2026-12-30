@@ -91,6 +91,14 @@ export interface UsageReading {
   activeGroup?: string;
 }
 
+export interface ModelInfo {
+  /** Value accepted by `/model <provider>/<id>`. */
+  id: string;
+  name: string;
+  description?: string;
+  isDefault?: boolean;
+}
+
 export interface TeamMember {
   instanceId: string;
   provider: ProviderId;
@@ -141,6 +149,13 @@ export interface ReviewRecord {
   comments: string;
   createdAt: string;
   completedAt?: string;
+}
+
+/** What a task changed and what reviewers said about it. */
+export interface TaskDetail {
+  /** Unified diff including new files; empty until the task has produced a candidate. */
+  diff: string;
+  reviews: ReviewRecord[];
 }
 
 export interface AgentMessage {
@@ -309,15 +324,18 @@ export type WorkerMethod =
   | "approval.decide"
   | "doctor"
   | "usage.read"
+  | "models.list"
   | "settings.get"
   | "settings.update"
   | "team.dev"
   | "team.list"
   | "team.update"
   | "plan.create"
+  | "plan.discard"
   | "tasks.list"
   | "task.assign"
   | "task.run"
+  | "task.show"
   | "message.send"
   | "message.broadcast"
   | "message.discuss"

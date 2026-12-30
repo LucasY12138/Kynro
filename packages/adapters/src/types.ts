@@ -1,4 +1,4 @@
-import type { ProviderCapabilities, ProviderId, UsageReading } from "@kynro/protocol";
+import type { ModelInfo, ProviderCapabilities, ProviderId, UsageReading } from "@kynro/protocol";
 
 export interface ProbeResult {
   provider: ProviderId;
@@ -85,5 +85,7 @@ export interface AgentAdapter {
   send(input: AdapterSendInput, onEvent?: (event: AdapterEvent) => void): Promise<AdapterTurnResult>;
   cancel(): Promise<void>;
   readUsage(): Promise<UsageReading>;
+  /** Models the signed-in account can select. Sends no prompt. */
+  listModels?(): Promise<ModelInfo[]>;
   close(): Promise<void>;
 }

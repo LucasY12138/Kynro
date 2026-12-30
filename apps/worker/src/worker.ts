@@ -418,6 +418,11 @@ export class SessionWorker {
           background: params.background === true,
         });
 
+      case "models.list": {
+        const adapter = this.registry.get(String(params.provider ?? "") as ProviderId);
+        return (await adapter?.listModels?.()) ?? [];
+      }
+
       case "master.switch": {
         const provider = String(params.provider ?? "") as ProviderId;
         const model = typeof params.model === "string" ? params.model : null;
@@ -502,6 +507,9 @@ export class SessionWorker {
 
       case "team.update": {
         const instanceId = String(params.instanceId ?? "");
+        if (params.model !== undefined) {
+          return this.planner.updateMemberModel(instanceId, params.model === null ? null : String(params.model));
+        }
         const role = String(params.role ?? "general") as AgentRole;
         return this.planner.updateMemberRole(instanceId, role);
       }
@@ -514,6 +522,12 @@ export class SessionWorker {
         const tasks = Array.isArray(params.tasks) ? (params.tasks as ProposedTask[]) : [];
         return this.planner.proposeAndValidatePlan(tasks);
       }
+
+      case "plan.discard":
+        return this.planner.discardPlan();
+
+      case "task.show":
+        return this.team.show(String(params.taskId ?? ""));
 
       case "tasks.list":
         return this.planner.listTasks();

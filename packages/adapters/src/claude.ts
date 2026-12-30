@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ProviderCapabilities, UsageReading } from "@kynro/protocol";
+import type { ModelInfo, ProviderCapabilities, UsageReading } from "@kynro/protocol";
 import { evaluateCapabilities, getConnectGuidance } from "./capabilities.js";
 import { runSafeCli, spawnJsonRpcChannel, type JsonRpcChannel } from "./env.js";
 import type {
@@ -280,6 +280,25 @@ export class ClaudeAdapter implements AgentAdapter {
       (lastAccountUsage && withoutExpiredWindows(lastAccountUsage)) ??
       unknownUsage("claude", "Unknown until the first Claude turn in this session")
     );
+  }
+
+  async listModels(): Promise<ModelInfo[]> {
+    const ch = spawnJsonRpcChannel(this.binary, CLAUDE_ARGS, { cwd: this.defaultCwd, protocol: "claude_control" });
+    try {
+      const init = (await ch.request("initialize", {}, 20000)) as {
+        models?: Array<{ value: string; displayName?: string; description?: string }>;
+      };
+      // "default" is the same as naming no model, which the picker already offers.
+      return (init.models ?? [])
+        .filter((m) => m.value !== "default")
+        .map((m) => ({
+          id: m.value,
+          name: m.displayName || m.value,
+          ...(m.description ? { description: m.description } : {}),
+        }));
+    } finally {
+      await ch.close();
+    }
   }
 
   async close(): Promise<void> {

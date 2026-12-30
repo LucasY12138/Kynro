@@ -10,7 +10,7 @@ const skip = spawnSync("python3", ["-c", "import pty"]).status === 0 ? false : "
 
 test("full-screen CLI in a real terminal", { skip, concurrency: true }, async (t) => {
   await Promise.all(
-    ["quit", "approval", "resume", "sigterm", "crash", "inline"].map((scenario) =>
+    ["quit", "approval", "resume", "model", "team", "sigterm", "crash", "inline"].map((scenario) =>
       t.test(scenario, async () => {
         const { stdout } = await run("python3", [script, process.execPath, scenario], { timeout: 60_000 });
         assert.equal(stdout.trim(), "ok");

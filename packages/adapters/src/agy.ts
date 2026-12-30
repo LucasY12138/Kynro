@@ -1,4 +1,4 @@
-import type { ProviderCapabilities, UsageReading } from "@kynro/protocol";
+import type { ModelInfo, ProviderCapabilities, UsageReading } from "@kynro/protocol";
 import { evaluateCapabilities, getConnectGuidance } from "./capabilities.js";
 import { runSafeCli, spawnJsonRpcChannel, type JsonRpcChannel } from "./env.js";
 import type {
@@ -15,6 +15,14 @@ import { parseAgyUsage, unknownUsage } from "./usage.js";
 
 const CLIENT_INFO = { name: "kynro", version: "0.1.0-alpha.0" };
 const AGY_ARGS = ["acp", "--sandbox", "--process-per-session", "--include-default-customizations=false"];
+
+/** `agy models` prints one `id<TAB>name` line per model, after a progress message. */
+export function parseAgyModels(stdout: string): ModelInfo[] {
+  return stdout.split("\n").flatMap((line) => {
+    const [id, name] = line.split("\t").map((part) => part.trim());
+    return id && name ? [{ id, name }] : [];
+  });
+}
 
 export class AgyAdapter implements AgentAdapter {
   readonly provider = "agy" as const;
@@ -317,6 +325,12 @@ export class AgyAdapter implements AgentAdapter {
 
   async readUsage(): Promise<UsageReading> {
     return this.fetchUsage(this.currentModel);
+  }
+
+  async listModels(): Promise<ModelInfo[]> {
+    const res = await runSafeCli(this.binary, ["models"], this.defaultCwd);
+    if (!res.ok) throw new Error(`agy models failed: ${res.message}`);
+    return parseAgyModels(res.stdout);
   }
 
   async close(): Promise<void> {

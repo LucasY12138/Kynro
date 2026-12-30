@@ -1,22 +1,31 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ApprovalRecord, ProviderId, SessionEvent, TurnSummary, UsageReading } from "@kynro/protocol";
+import { parseCliInput, type ApprovalRecord, type ModelInfo, type ProviderId, type SessionEvent, type TaskNode, type TurnSummary, type UsageReading } from "@kynro/protocol";
 import type { KynroCli } from "../app.js";
-import { renderApprovalCard, renderTurnFooter } from "../render.js";
+import { renderApprovalCard, renderDiff, renderTaskDetails, renderTurnFooter } from "../render.js";
 import { AgentBar } from "./agent-bar.js";
 import { CommandMenu } from "./command-menu.js";
 import { Composer, PromptHistory } from "./composer.js";
 import type { InputEvent } from "./keys.js";
+import { Picker } from "./picker.js";
 import { Screen, type Frame, type ScreenOptions } from "./screen.js";
 import { formatDuration, oneLine, providerColor, sanitizeTerminalText, style, truncateVisible, visibleWidth } from "./theme.js";
+import {
+  assigneePicker, changeModelPicker, goalAsk, memberModelPicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, reviewerPicker, teamPicker,
+  type GuideAction, type GuidePicker, type GuideStep,
+} from "./team-guide.js";
 import { Transcript } from "./transcript.js";
 
 const USAGE_REFRESH_MS = 5 * 60_000;
 const SPINNER_MS = 100;
-/** Keys typed before the user could have read a new approval card must not decide it. */
+/** Keys typed before the user could have read a new approval card or menu must not decide it. */
 const APPROVAL_GUARD_MS = 600;
 const EXIT_CONFIRM_MS = 2000;
 const WHEEL_LINES = 3;
+/** Commands after which the next step is offered. */
+const TEAM_COMMANDS = new Set(["dev", "plan", "tasks", "run", "review", "assign"]);
+
+type Ask = Extract<GuideAction, { type: "ask" }>;
 
 export interface FullscreenOptions {
   stdin?: ScreenOptions["stdin"];
@@ -42,6 +51,14 @@ export class FullscreenApp {
   private approval: { record: ApprovalRecord; shownAt: number } | null = null;
   /** Approvals the user postponed with Esc; still decidable with /approve and /deny. */
   private readonly postponed = new Set<string>();
+  /** Menu shown in place of the prompt; `back` holds the menus it was opened from. */
+  private picker: { menu: Picker<GuideAction>; shownAt: number; guarded: boolean; back: GuidePicker[] } | null = null;
+  /** The prompt is collecting text for this step instead of a request. */
+  private ask: Ask | null = null;
+  private tasks: TaskNode[] = [];
+  private step: GuideStep | null = null;
+  /** Goal of the current plan, so that a change request can build on it. */
+  private goal: string | null = null;
   /** Response text streamed so far in the current turn. */
   private streamed = "";
   private thinkingSince = 0;
@@ -100,11 +117,15 @@ export class FullscreenApp {
     this.transcript.clear();
     this.postponed.clear();
     this.approval = null;
+    this.picker = null;
+    this.ask = null;
+    this.goal = null;
+    void this.refreshStep().then(() => this.screen.update(), () => {});
     const { history } = this.cli;
     if (history.length === 0) {
       this.transcript.add(
         "notice",
-        "New session. Type a request, / for commands, or /dev codex:planner agy:reviewer to start a team.",
+        "New session. Type a request, /dev to start a team, /model to choose a model, or / for all commands.",
       );
     }
     for (const turn of history) {
@@ -200,29 +221,65 @@ export class FullscreenApp {
 
   // ---- Commands --------------------------------------------------------------------------
 
-  private async submit(input: string): Promise<void> {
-    const sessionBefore = this.cli.sessionId;
+  /** Runs what the user typed, opening a menu for commands that are missing their arguments. */
+  private async dispatch(input: string): Promise<void> {
+    const { ask } = this;
+    this.ask = null;
+    if (ask && !input.startsWith("/")) return this.submit(ask.commands(input));
+
+    const command = parseCliInput(input);
+    const team = this.cli.snapshot?.team ?? [];
+    switch (command.kind) {
+      case "model":
+        if (!command.target) return this.openProviders();
+        break;
+      case "dev":
+        if (command.args.length === 0) return this.openTeam();
+        break;
+      case "team":
+        if (command.args.length === 0) {
+          if (team.length === 0) return this.openTeam();
+          return this.open(membersPicker(team));
+        }
+        if (command.args[0] === "model" && command.args.length === 2) {
+          const member = team.find((m) => m.instanceId === command.args[1]);
+          if (member) return this.perform({ type: "changeModel", member });
+        }
+        break;
+      case "plan":
+        if (command.args.length === 0) return team.length > 0 ? this.perform(goalAsk()) : this.openTeam();
+        break;
+      case "run":
+        if (command.args.length === 0) return this.guide();
+        break;
+      case "review":
+      case "assign": {
+        const member = command.kind === "review" ? command.reviewerId : command.instanceId;
+        if (member) break;
+        await this.refreshStep();
+        const task = this.tasks.find((t) => t.id === command.taskId);
+        if (!task) return this.guide();
+        this.open((command.kind === "review" ? reviewerPicker : assigneePicker)(task, team));
+        return;
+      }
+    }
+    return this.submit([input]);
+  }
+
+  /** Runs commands in order. Stops at the first failure unless `keepGoing` is set. */
+  private async submit(inputs: readonly string[], opts: { keepGoing?: boolean } = {}): Promise<void> {
     this.busy = true;
     this.cancelling = false;
-    this.streamed = "";
-    this.transcript.add("user", input);
-    this.transcript.toBottom();
+    this.picker = null;
     let exit = false;
-    try {
-      const result = await this.cli.executeInput(input, this.contentWidth());
-      exit = result.shouldExit ?? false;
-      if (this.cli.sessionId !== sessionBefore) this.showSession();
-      if (result.summary) {
-        this.settleResponse(result.summary);
-        this.addFooter(result.summary);
-      } else if (result.output) {
-        this.transcript.add("styled", result.output);
-        if (this.cancelling) this.transcript.add("notice", "Interrupted.");
-      }
-    } catch (error) {
-      if (this.cancelling) this.transcript.add("notice", "Interrupted.");
-      else this.transcript.add("error", (error as Error).message);
+    let ok = true;
+    for (const input of inputs) {
+      const result = await this.execute(input);
+      exit = result.exit;
+      ok = result.ok;
+      if (exit || this.cancelling || (!ok && !opts.keepGoing)) break;
     }
+    const cancelled = this.cancelling;
     this.busy = false;
     this.cancelling = false;
     this.thinkingSince = 0;
@@ -234,7 +291,212 @@ export class FullscreenApp {
     await this.cli.refreshSnapshot().catch(() => null);
     this.nextApproval();
     this.refreshUsage(this.agents.connected);
+
+    const last = parseCliInput(inputs.at(-1)!);
+    if (TEAM_COMMANDS.has(last.kind)) {
+      const goal = /^\/plan\s+--auto\s+([\s\S]+)/.exec(inputs.at(-1)!)?.[1] ?? null;
+      if (goal && ok) this.goal = goal;
+      if (cancelled) await this.refreshStep().catch(() => {});
+      else if (goal && !ok) this.offer(planFailedPicker(goal));
+      else await this.guide(true).catch(() => {});
+    }
     this.screen.update();
+  }
+
+  private async execute(input: string): Promise<{ ok: boolean; exit: boolean }> {
+    const sessionBefore = this.cli.sessionId;
+    this.streamed = "";
+    this.transcript.add("user", input);
+    this.transcript.toBottom();
+    let exit = false;
+    let ok = true;
+    try {
+      const result = await this.cli.executeInput(input, this.contentWidth());
+      exit = result.shouldExit ?? false;
+      ok = !result.output.startsWith("[ERR]");
+      if (this.cli.sessionId !== sessionBefore) this.showSession();
+      if (result.summary) {
+        this.settleResponse(result.summary);
+        this.addFooter(result.summary);
+      } else if (result.output) {
+        this.transcript.add("styled", result.output);
+        if (this.cancelling) this.transcript.add("notice", "Interrupted.");
+      }
+    } catch (error) {
+      ok = false;
+      if (this.cancelling) this.transcript.add("notice", "Interrupted.");
+      else this.transcript.add("error", (error as Error).message);
+    }
+    return { ok, exit };
+  }
+
+  // ---- Menus -----------------------------------------------------------------------------
+
+  private async refreshStep(): Promise<void> {
+    this.tasks = await this.cli.tasks();
+    this.step = nextStep(this.cli.snapshot?.team ?? [], this.tasks, this.goal);
+  }
+
+  /** Offers the next team step. `automatic` is set when the user did not ask for it. */
+  private async guide(automatic = false): Promise<void> {
+    await this.refreshStep();
+    if (!this.step) {
+      if (!automatic) await this.openTeam();
+    } else if (this.step.picker) {
+      if (automatic) this.offer(this.step.picker);
+      else this.open(this.step.picker);
+    } else if (!automatic || !this.composer.text) {
+      await this.perform(goalAsk());
+    }
+    this.screen.update();
+  }
+
+  /** Opens a menu nobody asked for, unless that would take the keyboard from a draft. */
+  private offer(spec: GuidePicker): void {
+    if (!this.composer.text && !this.approval) this.open(spec, [], true);
+  }
+
+  private open(spec: GuidePicker, back: GuidePicker[] = [], guarded = false): void {
+    this.ask = null;
+    this.picker = { menu: new Picker(spec), shownAt: this.now(), guarded, back };
+    this.transcript.toBottom();
+    this.screen.update();
+  }
+
+  /** Shows progress while a menu's contents load. Returns null after a failure or an interrupt. */
+  private async load<T>(label: string, work: () => Promise<T>): Promise<T | null> {
+    this.busy = true;
+    this.cancelling = false;
+    this.cli.live.startCommand(label);
+    this.screen.update();
+    try {
+      const result = await work();
+      return this.cancelling ? null : result;
+    } catch (error) {
+      this.transcript.add("error", (error as Error).message);
+      return null;
+    } finally {
+      this.busy = false;
+      this.cancelling = false;
+      this.cli.live.finishCommand();
+      this.screen.update();
+    }
+  }
+
+  private async openTeam(): Promise<void> {
+    const probes = await this.load("Checking available agents…", () => this.cli.providers());
+    const snap = this.cli.snapshot;
+    if (probes && snap) this.open(teamPicker(probes, snap));
+  }
+
+  private async openProviders(): Promise<void> {
+    const probes = await this.load("Checking available agents…", () => this.cli.providers());
+    const snap = this.cli.snapshot;
+    if (probes && snap) this.open(providerPicker(probes, snap));
+  }
+
+  private async openModels(provider: string, back: GuidePicker[]): Promise<void> {
+    const models = await this.load(`Loading ${provider} models…`, () => this.cli.models(provider));
+    const snap = this.cli.snapshot;
+    if (!models || !snap) return;
+    const unreviewed = this.tasks.filter((t) => t.status === "reported" || t.status === "in_review").length;
+    this.open(modelPicker(provider, models, snap, unreviewed), back);
+  }
+
+  private async openMemberModels(
+    provider: string,
+    build: (models: ModelInfo[]) => GuidePicker,
+    back: GuidePicker[],
+  ): Promise<void> {
+    const models = await this.load(`Loading ${provider} models…`, () => this.cli.models(provider));
+    if (models) this.open(build(models), back);
+    else if (back.length > 0) this.open(back.at(-1)!, back.slice(0, -1));
+  }
+
+  private async showDiffs(taskIds: string[]): Promise<void> {
+    for (const id of taskIds) {
+      const { diff } = await this.cli.taskDetail(id);
+      this.transcript.add("notice", diff ? `Changes in ${id}` : `${id} has no changes to show`);
+      if (diff) this.transcript.add("styled", renderDiff(diff));
+    }
+  }
+
+  private async rework(taskId: string): Promise<void> {
+    const owner = this.tasks.find((t) => t.id === taskId)?.ownerInstanceId;
+    const { reviews } = await this.cli.taskDetail(taskId);
+    const comments = oneLine(reviews.at(-1)?.comments ?? "");
+    await this.submit([
+      ...(owner && comments ? [`/chat ${owner} Reviewer feedback on task ${taskId}: ${comments}`] : []),
+      `/run ${taskId}`,
+    ]);
+  }
+
+  /** Carries out a menu choice. `back` is the path of menus that led to it. */
+  private async perform(action: GuideAction, back: GuidePicker[] = []): Promise<void> {
+    switch (action.type) {
+      case "commands":
+        return this.submit(action.commands, { keepGoing: action.keepGoing ?? false });
+      case "ask":
+        this.ask = action;
+        if (action.initial) this.composer.setText(action.initial);
+        return;
+      case "pick":
+        return this.open(action.picker, back);
+      case "details": {
+        const { tasks } = this;
+        this.transcript.add("styled", "", {
+          view: (width) => renderTaskDetails(tasks, { styled: true, columns: width }),
+        });
+        return this.guide();
+      }
+      case "diff":
+        await this.showDiffs(action.taskIds);
+        return this.guide();
+      case "rework":
+        return this.rework(action.taskId);
+      case "team":
+        return this.openTeam();
+      case "memberModels": {
+        const { members, index } = action;
+        return this.openMemberModels(members[index]!.provider, (m) => memberModelPicker(members, index, m), back);
+      }
+      case "changeModel": {
+        const { member } = action;
+        return this.openMemberModels(member.provider, (m) => changeModelPicker(member, m), back);
+      }
+      case "provider":
+        return this.openModels(action.provider, back);
+      case "close":
+        return;
+    }
+  }
+
+  private onPickerInput(event: InputEvent): void {
+    const { menu, back, shownAt, guarded } = this.picker!;
+    const result = menu.onInput(event);
+    switch (result.type) {
+      case "none":
+        return;
+      case "blocked":
+        return this.notify(result.reason);
+      case "closed": {
+        const previous = back.at(-1);
+        if (previous) this.open(previous, back.slice(0, -1));
+        else this.picker = null;
+        return;
+      }
+      case "typed":
+        this.picker = null;
+        this.composer.insert(result.text);
+        return;
+      case "picked":
+        if (guarded && this.now() - shownAt < APPROVAL_GUARD_MS) return;
+        this.picker = null;
+        void this.perform(result.value, [...back, menu.spec]).catch((error: Error) => {
+          this.transcript.add("error", error.message);
+          this.screen.update();
+        });
+    }
   }
 
   private refreshUsage(providers: string[]): void {
@@ -270,14 +532,24 @@ export class FullscreenApp {
     // A failed decision leaves it pending; do not show the same card in a loop.
     this.postponed.add(record.id);
     this.approval = null;
-    void this.submit(`/${approve ? "approve" : "deny"} ${record.id}`);
+    void this.submit([`/${approve ? "approve" : "deny"} ${record.id}`]);
   }
 
   // ---- Input -----------------------------------------------------------------------------
 
+  /** An approval always comes first, and running work owns the screen. */
+  private get pickerActive(): boolean {
+    return this.picker !== null && !this.busy && !this.approval;
+  }
+
   private onInput(event: InputEvent): void {
     if (event.type === "wheel") {
       this.transcript.scroll(event.direction === "up" ? WHEEL_LINES : -WHEEL_LINES);
+      return;
+    }
+    if (this.pickerActive && !(event.type === "key" && (event.ctrl ? !["n", "p"].includes(event.name) : /^page/.test(event.name)))) {
+      this.onPickerInput(event);
+      this.menu.update(this.composer.text, !this.composer.browsingHistory);
       return;
     }
     if (event.type === "text") {
@@ -354,6 +626,10 @@ export class FullscreenApp {
 
   private onEscape(): void {
     if (this.menu.isOpen) this.menu.dismiss();
+    else if (this.ask && !this.busy) {
+      if (this.ask.initial === this.composer.text) this.composer.setText("");
+      this.ask = null;
+    }
     else if (this.busy) this.interrupt();
     else if (this.approval) {
       this.postponed.add(this.approval.record.id);
@@ -366,6 +642,10 @@ export class FullscreenApp {
   private onCtrlC(): void {
     if (this.busy && !this.cancelling) {
       this.interrupt();
+      return;
+    }
+    if (this.pickerActive) {
+      this.picker = null;
       return;
     }
     if (!this.busy && this.composer.text) {
@@ -391,7 +671,12 @@ export class FullscreenApp {
       return;
     }
     const input = this.composer.submit();
-    if (input) void this.submit(input);
+    if (input) {
+      void this.dispatch(input).catch((error: Error) => {
+        this.transcript.add("error", error.message);
+        this.screen.update();
+      });
+    }
   }
 
   private notify(text: string): void {
@@ -409,7 +694,8 @@ export class FullscreenApp {
     const pad = (line: string) => ` ${truncateVisible(line, width)}`;
 
     const prompt = this.composer.render(width - 6, Math.max(1, Math.min(6, height - 7)));
-    const box = this.promptBox(prompt.rows, width);
+    const picker = this.pickerActive ? this.picker!.menu : null;
+    const box = picker ? picker.render(width, Math.max(5, Math.min(14, height - 6))) : this.promptBox(prompt.rows, width);
 
     let free = height - box.length - 1; // the hint row is always shown
     const bar = this.agents.render(width, Math.max(1, Math.min(4, free - 5)), this.cli.snapshot?.masterProvider ?? null);
@@ -424,6 +710,7 @@ export class FullscreenApp {
     if (this.approval && !this.busy) status = [this.approvalPrompt()];
     else if (!this.ready) status = [style.muted("Starting session…")];
     else if (this.busy) status = this.statusLines(width);
+    else if (this.ask) status = [`${style.accent("◆")} ${style.bold(this.ask.title)}  ${style.muted("enter to continue · esc to skip")}`];
     status = status.slice(0, Math.max(1, Math.floor(free / 3)));
     free -= status.length;
     const team = this.cli.live.teamLines(width, this.frame);
@@ -434,6 +721,7 @@ export class FullscreenApp {
     const top = [...header, ...view, ...Array.from({ length: Math.max(0, free - view.length) }, () => "")];
     const above = [...top, ...shownTeam, ...status, ...menu];
     const rows = [...above, ...box, ...shownBar, this.hints(width)].map(pad);
+    if (picker) return { rows, cursor: null };
     return { rows, cursor: { row: above.length + 1 + prompt.row, col: 1 + 4 + prompt.col } };
   }
 
@@ -476,6 +764,7 @@ export class FullscreenApp {
 
   private placeholder(): string {
     if (this.approval && !this.busy) return "y to allow, n to deny";
+    if (this.ask && !this.busy) return this.ask.placeholder;
     return this.busy ? "Draft your next request" : "Describe a task, or type / for commands";
   }
 
@@ -486,6 +775,9 @@ export class FullscreenApp {
       ...(this.transcript.hasUnseen ? [style.accent("↓ new output below")] : []),
       ...(!this.transcript.following ? [style.accent(this.busy ? "scrolled up" : "scrolled up · esc to return")] : []),
       ...(pending > 0 ? [style.warn(`${pending} approval${pending === 1 ? "" : "s"} pending`)] : []),
+      ...(this.step?.hint && !this.busy && !this.pickerActive && !this.ask
+        ? [style.accent(`next: ${this.step.hint}${this.step.picker ? " · /tasks" : " · /plan"}`)]
+        : []),
       ...["enter send", "ctrl+j newline", "pgup/pgdn scroll", "ctrl+c exit"].map((h) => style.muted(h)),
     ];
     let row = "";

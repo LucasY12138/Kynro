@@ -6,6 +6,7 @@ import {
   FakeAdapter,
   AdapterRegistry,
   CodexAdapter,
+  parseAgyModels,
 } from "./index.js";
 
 test("buildSanitizedEnv strips provider API keys and preserves minimal shell vars", () => {
@@ -99,4 +100,10 @@ test("FakeAdapter supports start, resume, cancel, and registry probeAll", async 
   assert.equal(h2.resumed, true);
   assert.deepEqual(fakeA.resumedRefs, [h1.nativeSessionRef]);
   await registry.closeAll();
+});
+
+test("parseAgyModels skips the progress message and blank lines", () => {
+  assert.deepEqual(parseAgyModels("Fetching available models...\ngemini-x-high\tGemini X (High)\n\n"), [
+    { id: "gemini-x-high", name: "Gemini X (High)" },
+  ]);
 });

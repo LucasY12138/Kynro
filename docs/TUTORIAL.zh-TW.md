@@ -255,7 +255,7 @@ kynro --provider agy
 /model codex
 ```
 
-逐行送出，等上一個完成才輸入下一個。如果 `/model` 切換失敗，原本的 Master 會保持不變。
+逐行送出，等上一個完成才輸入下一個。只輸入 `/model` 會打開選單，讓你選擇 AI 和它目前可用的模型；模型太多時，直接打字就可以篩選。如果 `/model` 切換失敗，原本的 Master 會保持不變。
 
 **第四步：離開 Kynro，檢查並存檔**
 
@@ -307,105 +307,78 @@ git commit  你檢查並存檔
 
 繼續使用 `hello-kynro`。先確認 `git status` 沒有未存檔修改，然後執行 `kynro`。
 
+你只需要輸入一次 `/dev`，之後每一步 Kynro 都會顯示選單。用 `↑` `↓` 選擇再按 `Enter`，或直接按數字鍵。
+
 #### 步驟 1：組隊
 
 ```text
-/dev codex:lead agy:backend
+/dev
 ```
 
-格式是 `/dev <AI>:<角色>`，用空格分隔。可用角色：`lead`、`planner`、`frontend`、`backend`、`reviewer`、`qa`、`general`。
-
-只有 Codex 的話：
+選擇團隊組合：
 
 ```text
-/dev codex:lead codex:backend
+Who should be on the team?
+❯ 1. codex + agy     Both write, and review each other
+  2. codex ×2 + agy  More in parallel; uses more quota
+  3. codex ×2        One provider; both share its limits
+  4. Custom team     Choose the agents and roles yourself
 ```
 
-這樣成員是 `codex#1` 和 `codex#2`，下面的 `agy#1` 都要換成 `codex#2`。只有 Antigravity 也一樣，用 `/dev agy:lead agy:backend`。
+新手選第 1 項。只有一個 plan 就選 `×2`，讓兩個成員互相審查。畫面只會列出你能用的組合。
 
-- **團隊必須包含目前的 Master**，否則不能自動規劃。
-- 在 macOS 或 tmux，Kynro 會為每個成員打開監看視窗。系統詢問權限時可以允許；不想打開就在 `/dev` 後加 `--no-terminal`。
-- 角色是給 AI 的提示，不是權限限制。
+接着選擇模型：
 
-#### 步驟 2：下達目標
+- **Default models**：使用各 AI 的預設模型。新手直接按 `Enter`。
+- **Choose for each member**：逐個成員選模型。例如讓負責規劃的 `lead` 用較強的模型，其他成員用較快、較省額度的模型。
 
-這是**一整段**指令，直接貼上再按 `Enter`：
+之後想更改，輸入 `/team`，選擇成員，再選 **Model** 或 **Role**。`/model` 只改變單人對話的模型，不影響團隊成員。
+
+在 macOS 或 tmux，Kynro 會為每個成員打開監看視窗，系統詢問權限時可以允許。
+
+#### 步驟 2：輸入目標
+
+組隊後，輸入框會變成目標輸入框。貼上以下**一整段**文字再按 `Enter`：
 
 ```text
-/plan --auto 用 JavaScript ES modules 製作計算機，只用 Node 內建模組。分成三個任務：(1) add.mjs 匯出 add(a,b)，測試在 add.test.mjs；(2) multiply.mjs 匯出 multiply(a,b)，測試在 multiply.test.mjs；(3) calculator.mjs 匯出 calculate(op,a,b)，op 是 "add" 或 "multiply"，從 ./add.mjs 和 ./multiply.mjs 匯入函式，其他 op 要拋出 Error，測試在 calculator.test.mjs。任務 1 和 2 互相獨立，由不同成員負責；任務 3 依賴 1 和 2。每個任務的 claimedPaths 要包含自己的程式和測試檔。每個任務標題要寫清楚檔名、函式簽名和行為。
+用 JavaScript ES modules 製作計算機，只用 Node 內建模組。分成三個任務：(1) add.mjs 匯出 add(a,b)，測試在 add.test.mjs；(2) multiply.mjs 匯出 multiply(a,b)，測試在 multiply.test.mjs；(3) calculator.mjs 匯出 calculate(op,a,b)，op 是 "add" 或 "multiply"，從 ./add.mjs 和 ./multiply.mjs 匯入函式，其他 op 要拋出 Error，測試在 calculator.test.mjs。任務 1 和 2 互相獨立，由不同成員負責；任務 3 依賴 1 和 2。每個任務的 claimedPaths 要包含自己的程式和測試檔。每個任務標題要寫清楚檔名、函式簽名和行為。
 ```
 
-成功時會看到類似結果：
+#### 步驟 3：檢查並執行計劃
 
-```text
-[OK] Plan validated (mode=parallel, waves=[add,multiply] -> [calculator])
-```
+主 AI 拆分任務後，會出現：
 
-意思是 `add` 和 `multiply` 同時做，兩個都通過後才做 `calculator`。AI 每次取的任務 ID 可能不同，**以下指令請換成你畫面上的 ID**。
+| 選項 | 作用 |
+| --- | --- |
+| **Run the plan** | 執行所有可以開始的任務 |
+| **View full details** | 查看每個任務的完整內容、負責人和檔案 |
+| **Change the plan** | 輸入想修改的地方，由主 AI 重新規劃 |
+| **Reassign a task** | 更換負責人 |
+| **Discard the plan** | 拒絕計劃 |
+| **Not now** | 稍後再決定 |
 
-#### 步驟 3：檢查計劃
+先選 **View full details** 看清楚任務標題，沒問題再選 **Run the plan**。
 
-```text
-/tasks
-```
+#### 步驟 4：審查並寫入
 
-確認三件事：
+測試通過後，會出現審查選單：
 
-1. 每個任務是否有負責人（owner）。
-2. 依賴順序（deps）是否正確。
-3. 任務標題是否寫得夠清楚，因為執行的成員主要靠標題理解工作。
+| 選項 | 作用 |
+| --- | --- |
+| **Review and apply all** | 自動安排其他成員審查，通過後寫入專案 |
+| **View changes** | 先看改了什麼 |
+| **Choose the reviewer** | 自己選審查者 |
+| **Ask for changes** | 寫下意見，讓作者重做 |
 
-不滿意就修改要求，再執行一次 `/plan --auto`。要換負責人：
+如果審查者要求修改，選 **Let the author fix it**，Kynro 會把意見交給作者並重新執行。每個任務最多審查兩次，仍未通過就要重新規劃。
 
-```text
-/assign multiply agy#1
-```
+#### 步驟 5：繼續，直到完成
 
-#### 步驟 4：執行第一批
+`add` 和 `multiply` 通過後，選單會問你是否繼續做 `calculator`。重複執行和審查，直到顯示 `All 3 tasks verified and applied`。
 
-```text
-/run --ready
-```
+> **關掉了選單？** 輸入 `/tasks` 就會重新打開。畫面最底的 `next:` 也會提示下一步。想直接輸入其他要求，開始打字即可，選單會自動關閉。
 
-`--ready` 代表「執行所有可以開始的任務」。成功會顯示：
-
-```text
-Tests passed for multiply. Run /review multiply <reviewerId>.
-Tests passed for add. Run /review add <reviewerId>.
-```
-
-#### 步驟 5：互相審查
-
-**審查者不能是作者。** 如果 `add` 由 `codex#1` 寫、`multiply` 由 `agy#1` 寫：
-
-```text
-/review add agy#1
-/review multiply codex#1
-```
-
-看到 `verified=true` 才代表通過，檔案已寫入專案。
-
-`verified=false` 代表審查者要求修改，檔案沒有寫入。把意見告訴作者，再重做：
-
-```text
-/chat codex#1 請按審查意見修改 add：<貼上意見>
-/run add
-/review add agy#1
-```
-
-每個任務最多審查兩次，仍未通過就要重新規劃。
-
-#### 步驟 6：執行下一批
-
-```text
-/run --ready
-/review calculator agy#1
-/tasks
-```
-
-全部任務顯示 `VERIFIED` 就完成了。如果 `calculator` 的作者是 `agy#1`，審查者就改用 `codex#1`。
-
-#### 步驟 7：親自驗收
+#### 步驟 6：親自驗收
 
 離開 Kynro（`/quit`），然後：
 
@@ -418,6 +391,20 @@ git commit -m "Add calculator"
 
 恭喜，你已經完成第一次 AI 團隊協作！
 
+#### 進階：用指令代替選單
+
+選單執行的其實就是這些指令，你也可以直接輸入：
+
+```text
+/dev codex:lead agy:backend
+/plan --auto <目標>
+/tasks
+/run --ready
+/review add agy#1
+```
+
+格式是 `/dev <AI>:<角色>`，指定模型就寫成 `/dev <AI>/<模型>:<角色>`，可用角色有 `lead`、`planner`、`frontend`、`backend`、`reviewer`、`qa`、`general`。團隊必須包含目前的 Master，審查者不能是作者。不想打開監看視窗，就在 `/dev` 後加 `--no-terminal`。使用 `--no-alt-screen` 時沒有選單，Kynro 會改為顯示 `Next:` 和下一個指令。
+
 ### 7.4 跟團隊溝通
 
 | 目的 | 指令範例 |
@@ -426,7 +413,7 @@ git commit -m "Add calculator"
 | 通知所有人 | `/broadcast 所有日期使用 ISO 8601 UTC 字串` |
 | 讓團隊討論 | `/discuss 購物車金額應該用整數分還是小數？` |
 | 查看成員 | `/agents` |
-| 更改角色 | `/team role agy#1 reviewer` |
+| 更改成員的模型或角色 | `/team` |
 
 - 訊息只是溝通，**不會直接修改檔案**。成員之後執行 `/run` 時，會收到最近的訊息作為參考。
 - 每次溝通都會使用額度。`/discuss` 最多進行兩輪，每輪每個成員都會發言。
@@ -663,12 +650,14 @@ kynro --session sess_xxxxxxxx
 | --- | --- |
 | `/help`、`/status`、`/doctor`、`/usage` | 說明、狀態、診斷、額度 |
 | `/connect [provider]` | 登入說明 |
-| `/model [provider[/model]]` | 查看或切換 Master |
-| `/dev codex:lead agy:backend` | 組隊 |
-| `/agents`、`/team role <成員> <角色>` | 查看成員、更改角色 |
+| `/model` | 用選單選擇 Master 和模型（也可用 `/model provider/model`） |
+| `/dev` | 用選單組隊（也可用 `/dev codex:lead agy:backend`） |
+| `/agents` | 查看成員 |
+| `/team` | 用選單更改成員的模型或角色（也可用 `/team model <成員> <模型>`、`/team role <成員> <角色>`） |
 | `/plan --auto <目標>` | AI 自動拆分任務 |
 | `/plan <任務>` | 建立單一任務 |
-| `/tasks` | 查看任務 |
+| `/plan --discard` | 丟棄所有未完成審查的任務 |
+| `/tasks` | 查看任務，並打開下一步選單 |
 | `/assign <任務> <成員>` | 更換負責人 |
 | `/run --ready` | 執行所有就緒任務 |
 | `/run <任務> [檔案...]` | 執行或重試一個任務 |

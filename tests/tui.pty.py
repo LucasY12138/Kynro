@@ -87,6 +87,57 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             mark = s.send(b"/resume " + session + b"\r")
             s.expect(b"remember me", mark); s.expect(b"excerpts", mark)
             s.send(b"\x04"); assert s.finish() == 0
+        elif scenario == "model":
+            mark = s.send(b"/model\r"); s.expect(b"Which agent should be the Master?", mark); s.expect(b"not installed", mark)
+            mark = s.send(b"\r"); s.expect(b"Which codex model?", mark); s.expect(b"Small One", mark)
+            # Esc returns to the agents; typing narrows the models.
+            mark = s.send(b"\x1b"); s.expect(b"Which agent", mark)
+            mark = s.send(b"\r"); s.expect(b"Which codex model?", mark)
+            mark = s.send(b"small"); s.expect(b"clear filter", mark)
+            mark = s.send(b"\r"); s.expect(b"Switched Master to codex/small-1", mark)
+            s.send(b"/quit\r"); assert s.finish() == 0
+        elif scenario == "team":
+            git = lambda *a: subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], check=True, capture_output=True)
+            git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "x")
+            s.send(b"/quit\r"); s.finish(); s = Session(root); s.expect(b"64% left")  # reopen as a Git project
+            exists = lambda name: pathlib.Path(root, name).exists()
+            def choose(keys, needle, since=0):
+                time.sleep(.7)  # menus ignore keys pressed before they could be read
+                mark = s.send(keys); s.expect(needle, mark)
+                return mark
+            mark = s.send(b"/dev\r"); s.expect(b"Who should be on the team?", mark)
+            choose(b"\r", b"Which models should the team use?")
+            choose(b"2", b"Model for codex (lead), member 1 of 2")
+            choose(b"small", b"clear filter"); choose(b"\r", b"Model for agy (general), member 2 of 2")
+            # Esc goes back one member without losing the team.
+            choose(b"\x1b", b"member 1 of 2")
+            choose(b"small", b"clear filter"); choose(b"\r", b"member 2 of 2")
+            mark = choose(b"\r", b"What should the team build?")
+            assert b"/dev codex/small-1:lead agy:general" in s.out[mark:]
+            mark = s.send(b"/team\r"); s.expect(b"Which member do you want to change?", mark)
+            choose(b"2", b"Change agy#1"); choose(b"1", b"Which model should agy#1 use?")
+            choose(b"flash", b"clear filter"); choose(b"\r", b"agy#1 now uses flash-1")
+            mark = s.send(b"/plan\r"); s.expect(b"What should the team build?", mark)
+            choose(b"make two files\r", b"The plan has 2 tasks. Run it?")
+            choose(b"2", b"a.test.mjs")
+            # A change request replaces the plan instead of adding to it.
+            choose(b"3", b"What should change in the plan?")
+            choose(b"merge them\r", b"The plan has 1 task. Run it?")
+            choose(b"3", b"What should change in the plan?")
+            choose(b"\x1b", b"next: run 1 task")
+            mark = s.send(b"/plan --auto two files\r"); s.expect(b"The plan has 2 tasks. Run it?", mark)
+            choose(b"1", b"2 tasks passed tests. Review now?")
+            assert not exists("a.mjs"), "running must not touch the project"
+            choose(b"2", b"+export default 1;")
+            choose(b"1", b"The reviewer asked for changes to b")
+            assert exists("a.mjs") and not exists("b.mjs")
+            choose(b"1", b"1 task passed tests. Review now?")
+            choose(b"1", b"All 2 tasks verified and applied")
+            assert exists("b.mjs")
+            # Typing a request leaves the menu and keeps the text.
+            choose(b"hello there", b"hello there")
+            mark = s.send(b"\r"); s.expect(b"DONE", mark)
+            s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "sigterm":
             s.proc.send_signal(signal.SIGTERM); s.finish()
         elif scenario == "crash":

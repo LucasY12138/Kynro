@@ -73,6 +73,12 @@ export class TeamPlanner {
     specs?: readonly TeamMemberSpec[],
     opts: { allowExperimental?: boolean; provisionWorktrees?: boolean } = {},
   ): Promise<DevTeamResult> {
+    // Checked alongside the probes, once per provider and model.
+    const modelProblems = new Map<string, Promise<string | null>>();
+    for (const { provider, model } of specs ?? []) {
+      const key = `${provider}/${model}`;
+      if (model && !modelProblems.has(key)) modelProblems.set(key, this.modelProblem(provider, model));
+    }
     const probes = await this.registry.probeAll();
     const probeMap = new Map<ProviderId, ProbeResult>(probes.map((p) => [p.provider, p]));
     const snap = this.store.getSessionSnapshot(this.sessionId);
@@ -121,6 +127,12 @@ export class TeamPlanner {
         continue;
       }
 
+      const modelProblem = spec.model ? await modelProblems.get(`${spec.provider}/${spec.model}`) : null;
+      if (modelProblem) {
+        skipped.push({ provider: spec.provider, reason: modelProblem });
+        continue;
+      }
+
       const nextNum = (providerCounts.get(spec.provider) ?? 0) + 1;
       providerCounts.set(spec.provider, nextNum);
       const instanceId = spec.instanceId ?? `${spec.provider}#${nextNum}`;
@@ -144,6 +156,18 @@ export class TeamPlanner {
       members.push(member);
     }
 
+    // A new team replaces the old one, except members whose work is not finished.
+    if (members.length > 0) {
+      const working = new Set(
+        this.listTasks().filter((t) => t.status !== "verified").map((t) => t.ownerInstanceId),
+      );
+      for (const old of this.listMembers()) {
+        if (working.has(old.instanceId) || members.some((m) => m.instanceId === old.instanceId)) continue;
+        this.workspace?.removeWorktree(old.instanceId);
+        this.store.deleteTeamMember(this.sessionId, old.instanceId);
+      }
+    }
+
     this.store.appendEvent(this.sessionId, "team.updated", "core", {
       memberIds: members.map((m) => m.instanceId),
       skipped,
@@ -159,6 +183,27 @@ export class TeamPlanner {
 
   listMembers(): TeamMember[] {
     return this.store.listTeamMembers(this.sessionId);
+  }
+
+  /** Why a provider would refuse a model, or null when it is offered or cannot be checked. */
+  private async modelProblem(provider: ProviderId, model: string): Promise<string | null> {
+    const models = (await this.registry.get(provider)?.listModels?.().catch(() => [])) ?? [];
+    if (models.length === 0 || models.some((m) => m.id === model)) return null;
+    return `'${model}' is not a model that ${provider} offers. Run /model to see the list.`;
+  }
+
+  /** `null` returns the member to the provider's default model. */
+  async updateMemberModel(instanceId: string, model: string | null): Promise<TeamMember> {
+    const find = () => this.listMembers().find((m) => m.instanceId === instanceId);
+    const target = find();
+    if (!target) throw new Error(`Team member '${instanceId}' not found.`);
+    const problem = model ? await this.modelProblem(target.provider, model) : null;
+    if (problem) throw new Error(problem);
+    // Read again: the check above takes seconds, and other fields may have changed.
+    const updated: TeamMember = { ...(find() ?? target), model };
+    this.store.upsertTeamMember(this.sessionId, updated);
+    this.store.appendEvent(this.sessionId, "team.updated", "cli", { instanceId, model });
+    return updated;
   }
 
   updateMemberRole(instanceId: string, role: AgentRole): TeamMember {
@@ -178,7 +223,10 @@ export class TeamPlanner {
    * Phase 2.2: Validates an acyclic task DAG (Kahn's algorithm), enforces revision limits,
    * selects execution mode (single/parallel/serial), and auto-assigns owners by role preference.
    */
-  proposeAndValidatePlan(proposals: readonly ProposedTask[]): PlanValidationResult {
+  proposeAndValidatePlan(
+    proposals: readonly ProposedTask[],
+    opts: { replaceUnstarted?: boolean } = {},
+  ): PlanValidationResult {
     const snap = this.store.getSessionSnapshot(this.sessionId);
     if (!snap) throw new Error(`Session not found: ${this.sessionId}`);
 
@@ -277,6 +325,10 @@ export class TeamPlanner {
       }
     }
 
+    if (opts.replaceUnstarted) {
+      // Otherwise `/run --ready` would also run what is left of the plan this one replaces.
+      this.dropTasks((t) => ["pending", "queued", "failed", "paused"].includes(t.status) && !taskMap.has(t.id));
+    }
     const tasks = this.store.saveTaskPlan(this.sessionId, snap.masterEpoch, assignedProposals);
     const hasParallelWave = waves.some((w) => w.length > 1);
     const mode: PlanValidationResult["mode"] =
@@ -290,6 +342,18 @@ export class TeamPlanner {
     });
 
     return { ok: true, tasks, waves, mode };
+  }
+
+  /** Drops every task that is not finished or running. Verified changes stay in the workspace. */
+  discardPlan(): string[] {
+    return this.dropTasks((t) => t.status !== "verified" && t.status !== "running");
+  }
+
+  private dropTasks(match: (task: TaskNode) => boolean): string[] {
+    const dropped = this.listTasks().filter(match);
+    for (const task of dropped) if (task.ownerInstanceId) this.workspace?.releaseLeases(task.ownerInstanceId);
+    this.store.deleteTasks(this.sessionId, dropped.map((t) => t.id));
+    return dropped.map((t) => t.id);
   }
 
   private rejectPlan(reason: string): PlanValidationResult {

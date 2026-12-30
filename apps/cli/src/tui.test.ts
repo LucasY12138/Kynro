@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AgentBar, canUseAltScreen, CommandMenu, Composer, drawBox, KeyParser, PromptHistory, renderApprovalCard,
-  renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
-  type InputEvent,
+  nextStep, Picker, reviewCommands, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
+  type GuideAction, type InputEvent,
 } from "./index.js";
+import type { TaskNode, TeamMember } from "@kynro/protocol";
 
 test("KeyParser reassembles split escapes, UTF-8 and pastes", () => {
   const bytes = Buffer.from("中\x1b[A\x1b[200~line 1\nline 2\r\x1b[201~\x1b[<64;5;5M\r", "utf8");
@@ -189,4 +190,70 @@ test("alternate screen is used only on capable interactive terminals", () => {
   assert.equal(use({ KYNRO_ALT_SCREEN: "never" }), false);
   assert.equal(use({ ZELLIJ: "0" }), false);
   assert.equal(use({ ZELLIJ: "0", KYNRO_ALT_SCREEN: "always" }), true);
+});
+
+test("Picker selects, filters, explains blocked options and gives way to typing", () => {
+  const spec = {
+    title: "Pick",
+    note: "A note",
+    options: [
+      { label: "Alpha", description: "first", value: "a" },
+      { label: "Beta 中文", value: "b", disabled: "not signed in" },
+      { label: "Gamma", value: "c" },
+    ],
+  };
+  const key = (name: string) => ({ type: "key", name }) as InputEvent;
+  const text = (t: string) => ({ type: "text", text: t }) as InputEvent;
+  const menu = new Picker(spec);
+  menu.onInput(key("up"));
+  assert.deepEqual(menu.onInput(key("enter")), { type: "picked", value: "c" });
+  assert.deepEqual(menu.onInput(text("2")), { type: "blocked", reason: "not signed in" });
+  assert.deepEqual(menu.onInput(text("9")), { type: "none" });
+  assert.deepEqual(menu.onInput(text("hi")), { type: "typed", text: "hi" });
+  assert.deepEqual(menu.onInput(key("escape")), { type: "closed" });
+
+  const filtered = new Picker({ ...spec, filter: true });
+  filtered.onInput(text("gam"));
+  assert.equal(filtered.selected?.value, "c");
+  filtered.onInput(text("zzz"));
+  assert.deepEqual(filtered.onInput(key("enter")), { type: "none" });
+  assert.deepEqual(filtered.onInput(key("escape")), { type: "none" }, "the first Esc only clears the filter");
+  assert.equal(filtered.selected?.value, "a");
+
+  const many = Array.from({ length: 40 }, (_, i) => ({ label: `Model ${i} 中文字`, description: "d".repeat(80), value: i }));
+  for (const width of [38, 60, 118]) {
+    for (const rows of [5, 8, 14]) {
+      const lines = new Picker({ title: "T".repeat(90), note: "n", options: many, initial: 39, filter: true }).render(width, rows);
+      assert.ok(lines.length <= rows, `${lines.length} rows for ${rows}`);
+      assert.ok(lines.every((l) => visibleWidth(l) === width));
+      assert.match(stripAnsi(lines.join("\n")), /❯ Model 39/);
+    }
+  }
+});
+
+test("nextStep follows a plan from running to review, fixes and completion", () => {
+  const member = (instanceId: string) =>
+    ({ instanceId, provider: instanceId.split("#")[0], role: "general", status: "ready" }) as TeamMember;
+  const task = (id: string, status: string, owner: string | null, extra: Partial<TaskNode> = {}) =>
+    ({ id, title: id, status, ownerInstanceId: owner, dependsOn: [], claimedPaths: [`${id}.mjs`], reviewRound: 0, ...extra }) as TaskNode;
+  const team = [member("codex#1"), member("codex#2"), member("agy#1")];
+  const first = (tasks: TaskNode[], members = team) => nextStep(members, tasks)?.picker?.options[0]?.value;
+  const commands = (action: GuideAction | undefined) => (action?.type === "commands" ? action.commands : action?.type);
+
+  assert.equal(nextStep([], []), null);
+  assert.equal(nextStep(team, [])?.picker, null, "a new team needs a goal");
+  assert.deepEqual(first([task("a", "pending", null)], []), { type: "team" });
+  assert.deepEqual(commands(first([task("a", "pending", "codex#1")])), ["/run --ready"]);
+  assert.equal(commands(first([task("a", "pending", "codex#1", { claimedPaths: [] })])), "ask");
+  assert.equal(commands(first([task("a", "pending", "gone#1")])), "pick");
+  assert.deepEqual(commands(first([task("a", "failed", "codex#1"), task("b", "pending", "agy#1")])), ["/run a"]);
+
+  const reported = ["a", "b", "c"].map((id, i) => task(id, "reported", team[i]!.instanceId));
+  assert.deepEqual(reviewCommands(reported, team), ["/review a agy#1", "/review b agy#1", "/review c codex#1"]);
+  assert.deepEqual(first([reported[0]!], [team[0]!]), { type: "team" }, "nobody may review their own work");
+
+  assert.equal(commands(first([task("a", "in_review", "codex#1", { reviewRound: 1 })])), "rework");
+  const usedUp = nextStep(team, [task("a", "in_review", "codex#1", { reviewRound: 2 })])!;
+  assert.ok(!usedUp.picker!.options.some((o) => o.value.type === "rework"), "a third review would be refused");
+  assert.match(nextStep(team, [task("a", "verified", "codex#1")])!.picker!.title, /verified and applied/);
 });

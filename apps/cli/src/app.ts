@@ -10,9 +10,11 @@ import {
   parseDevArgs,
   parseProviderModelTarget,
   type AgentRole,
+  type ModelInfo,
   type ProviderId,
   type SessionEvent,
   type SessionSnapshot,
+  type TaskDetail,
   type TaskNode,
   type TeamMember,
   type TurnSummary,
@@ -55,10 +57,13 @@ import { TerminalLauncher } from "./tui/terminal-launcher.js";
 import { canUseAltScreen } from "./tui/screen.js";
 import { COMMANDS } from "./tui/command-menu.js";
 import { FullscreenApp } from "./tui/fullscreen.js";
+import { nextStep } from "./tui/team-guide.js";
 import { sanitizeDeep, style, supportsColor } from "./tui/theme.js";
 
 /** Commands that run agents wait for the agent or a cancel, not for a client-side deadline. */
 const NO_TIMEOUT = 0;
+/** How long a provider check stays good enough to fill a menu. */
+const PROBE_TTL_MS = 60_000;
 
 export interface KynroCliOptions {
   projectRoot: string;
@@ -99,6 +104,8 @@ export class KynroCli {
   private latestSnapshot: SessionSnapshot | null = null;
   private lastSeq = 0;
   private turns: TurnRecord[] = [];
+  private readonly modelLists = new Map<string, { at: number; result: Promise<ModelInfo[]> }>();
+  private probes: { at: number; result: Promise<ProbeResult[]> } | null = null;
   private eventListener: ((event: SessionEvent) => void) | null = null;
 
   constructor(opts: KynroCliOptions) {
@@ -161,7 +168,50 @@ export class KynroCli {
 
   /** Probes every provider in the background; results arrive as `usage.updated` events. */
   async checkProviders(): Promise<void> {
-    if (this.client) await this.rpc(this.client, "doctor");
+    if (this.client) await this.probeProviders(this.client);
+  }
+
+  private probeProviders(client: WorkerClient): Promise<ProbeResult[]> {
+    const result = this.rpc<ProbeResult[]>(client, "doctor", undefined, NO_TIMEOUT);
+    const entry = { at: Date.now(), result };
+    this.probes = entry;
+    result.catch(() => {
+      if (this.probes === entry) this.probes = null;
+    });
+    return result;
+  }
+
+  /** Provider status for menus; reuses a check that is recent or still running. */
+  async providers(): Promise<ProbeResult[]> {
+    if (this.probes && Date.now() - this.probes.at < PROBE_TTL_MS) return this.probes.result;
+    return this.client ? this.probeProviders(this.client) : [];
+  }
+
+  async models(provider: string): Promise<ModelInfo[]> {
+    const known = this.modelLists.get(provider);
+    if (known && Date.now() - known.at < PROBE_TTL_MS) return known.result;
+    if (!this.client) return [];
+    const result = this.rpc<ModelInfo[]>(this.client, "models.list", { provider }, NO_TIMEOUT);
+    this.modelLists.set(provider, { at: Date.now(), result });
+    result.catch(() => this.modelLists.delete(provider));
+    return result;
+  }
+
+  async tasks(): Promise<TaskNode[]> {
+    return this.client ? this.rpc<TaskNode[]>(this.client, "tasks.list") : [];
+  }
+
+  async taskDetail(taskId: string): Promise<TaskDetail> {
+    if (!this.client) return { diff: "", reviews: [] };
+    return this.rpc<TaskDetail>(this.client, "task.show", { taskId });
+  }
+
+  /** Next step after a team command, for terminals without the full-screen menus. */
+  private async nextStepLine(input: string): Promise<string | null> {
+    if (!/^\/(dev|plan|tasks|run|review|assign)\b/.test(input)) return null;
+    const team = (await this.refreshSnapshot())?.team ?? [];
+    const step = nextStep(team, await this.tasks());
+    return step?.command ? `Next: ${step.command}` : null;
   }
 
   async refreshUsage(providers: string[]): Promise<void> {
@@ -362,7 +412,7 @@ export class KynroCli {
       case "doctor": {
         this.liveView.startCommand("Probing native CLIs & quotas…");
         try {
-          const probes = await this.rpc<ProbeResult[]>(client, "doctor");
+          const probes = await this.probeProviders(client);
           this.liveView.finishCommand();
           return { output: renderDoctor(probes, columns, renderOpts) };
         } finally {
@@ -371,7 +421,7 @@ export class KynroCli {
       }
 
       case "connect": {
-        const probes = await this.rpc<ProbeResult[]>(client, "doctor");
+        const probes = await this.probeProviders(client);
         const filtered = parsed.provider
           ? probes.filter((p) => p.provider === parsed.provider)
           : probes;
@@ -390,12 +440,20 @@ export class KynroCli {
         if (!parsed.target) {
           const snap = await this.rpc<SessionSnapshot>(client, "snapshot");
           this.latestSnapshot = snap;
-          const probes = await this.rpc<ProbeResult[]>(client, "doctor");
+          const probes = await this.probeProviders(client);
+          const available = await Promise.all(
+            probes.filter((p) => p.available).map(async (p) => {
+              const ids = (await this.models(p.provider).catch(() => [])).map((m) => m.id);
+              return ids.length > 0 ? [`${p.provider}: ${ids.join(", ")}`] : [];
+            }),
+          );
+          const models = available.flat();
           return {
             output: [
               renderHeader(snap, columns, renderOpts),
               "",
               renderDoctor(probes, columns, renderOpts),
+              ...(models.length > 0 ? ["", "Models (switch with /model <provider>/<model>):", ...models] : []),
             ].join("\n"),
           };
         }
@@ -458,6 +516,7 @@ export class KynroCli {
         const specs: TeamMemberSpec[] = parsedSpecs.map((s) => ({
           provider: s.provider,
           ...(s.role ? { role: s.role } : {}),
+          ...(s.model ? { model: s.model } : {}),
           priority: s.priority,
         }));
         this.liveView.startCommand("Initializing /dev multi-agent team…");
@@ -522,6 +581,13 @@ export class KynroCli {
 
       case "team": {
         const [sub, instanceId, role] = parsed.args;
+        if (sub === "model" && instanceId && role) {
+          const updated = await this.rpc<TeamMember>(client, "team.update", {
+            instanceId,
+            model: role === "default" ? null : role,
+          }, NO_TIMEOUT);
+          return { output: `[OK] ${updated.instanceId} now uses ${updated.model ?? "its default model"}` };
+        }
         if (sub === "role" && instanceId && role) {
           const updated = await this.rpc<TeamMember>(client, "team.update", { instanceId, role });
           return { output: `[OK] Updated ${updated.instanceId} role -> ${updated.role}` };
@@ -535,6 +601,7 @@ export class KynroCli {
               liveStates: this.liveView.getAgentStates(),
               columns,
             }),
+            "Update model with: /team model <instanceId> <model|default>",
             "Update role with: /team role <instanceId> <lead|planner|frontend|backend|reviewer|qa|general>",
           ].join("\n"),
         };
@@ -542,6 +609,12 @@ export class KynroCli {
 
       case "plan": {
         const template = parsed.args[0] ?? "login";
+        if (template === "--discard") {
+          const dropped = await this.rpc<string[]>(client, "plan.discard");
+          return {
+            output: dropped.length > 0 ? `[OK] Discarded ${dropped.join(", ")}` : "[OK] There were no unfinished tasks to discard.",
+          };
+        }
         const tasks =
           template === "login"
             ? [
@@ -887,6 +960,8 @@ export class KynroCli {
           const res = await this.executeInput(line.trim());
           if (res.output) this.emit(res.output);
           if (res.shouldExit) break;
+          const next = await this.nextStepLine(line.trim());
+          if (next) this.emit(this.styled ? style.accent(next) : next);
         } catch (err) {
           this.liveView.finishCommand();
           this.emit(this.styled ? `${style.error("✗")} ${style.error((err as Error).message)}` : `[ERR] ${(err as Error).message}`);
@@ -916,6 +991,8 @@ export class KynroCli {
     this.currentSocketPath = null;
     this.currentTokenFile = null;
     this.terminalLauncher = null;
+    this.probes = null;
+    this.modelLists.clear();
     if (this.client) {
       const client = this.client;
       this.client = null;

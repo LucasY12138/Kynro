@@ -11,4 +11,6 @@ export * from "./tui/composer.js";
 export * from "./tui/command-menu.js";
 export * from "./tui/markdown.js";
 export * from "./tui/agent-bar.js";
+export * from "./tui/picker.js";
+export * from "./tui/team-guide.js";
 export * from "./tui/fullscreen.js";

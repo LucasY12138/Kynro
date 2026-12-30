@@ -82,6 +82,11 @@ test("parseDevArgs supports spaced colons, planner role, and --no-terminal", () 
     { provider: "codex", role: "planner", priority: 1 },
     { provider: "claude", role: "backend", priority: 2 },
   ]);
+
+  assert.deepEqual(parseDevArgs(["Codex/GPT-x.1:lead", "agy/gemini-y"]).specs, [
+    { provider: "codex", role: "lead", model: "GPT-x.1", priority: 1 },
+    { provider: "agy", model: "gemini-y", priority: 2 },
+  ]);
 });
 
 test("validates live thinking/agent events and read-only observe method", () => {
