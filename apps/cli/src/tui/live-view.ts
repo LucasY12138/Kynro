@@ -2,11 +2,14 @@ import type { SessionEvent, TeamMember } from "@kynro/protocol";
 import {
   drawBox,
   formatDuration,
+  oneLine,
   padVisibleEnd,
+  sanitizeTerminalText,
   providerColor,
   SPINNER_FRAMES,
   style,
   truncateVisible,
+  visibleWidth,
 } from "./theme.js";
 
 export interface AgentLiveState {
@@ -36,7 +39,7 @@ export interface LiveViewOptions {
  * - Live /dev Team Dashboard showing which agents are working vs. done vs. ready
  */
 export class LiveView {
-  private readonly enabled: boolean;
+  private enabled: boolean;
   private readonly getColumns: () => number;
   private readonly writeRaw: (chunk: string) => void;
 
@@ -61,6 +64,12 @@ export class LiveView {
     this.enabled = opts.enabled;
     this.getColumns = opts.columns ?? (() => process.stdout.columns || 88);
     this.writeRaw = opts.writeRaw ?? ((s) => process.stdout.write(s));
+  }
+
+  /** Stops this view from drawing; state is still tracked for another renderer. */
+  disableDrawing(): void {
+    this.dispose();
+    this.enabled = false;
   }
 
   get isActive(): boolean {
@@ -100,7 +109,6 @@ export class LiveView {
    * Starts a transient loading indicator for a synchronous command (e.g. /doctor, /plan, /dev).
    */
   startCommand(label: string): void {
-    if (!this.enabled) return;
     this.turnActive = true;
     this.turnProvider = "";
     this.turnStartedAt = Date.now();
@@ -285,20 +293,25 @@ export class LiveView {
    * Builds the current frame lines (pure function, also useful for unit tests).
    */
   buildFrameLines(columns = this.getColumns()): string[] {
+    return [...this.statusLines(columns), ...this.teamLines(columns)];
+  }
+
+  /** Spinner, current step and thinking preview of the running command; empty when idle. */
+  statusLines(columns: number, hint = "", frameIdx = this.frameIdx): string[] {
     const lines: string[] = [];
-    const frame = SPINNER_FRAMES[this.frameIdx % SPINNER_FRAMES.length]!;
-    const maxW = Math.max(48, Math.min(columns, 116));
+    const frame = SPINNER_FRAMES[frameIdx % SPINNER_FRAMES.length]!;
+    const maxW = Math.min(columns, 116);
 
     if (this.turnActive) {
       const elapsed = formatDuration(Date.now() - this.turnStartedAt);
       const who = this.turnProvider
         ? `${providerColor(this.turnProvider)(style.bold(this.turnProvider))} ${style.subtle("·")} `
         : "";
-      const headerLine = `${style.accent(frame)} ${who}${style.text(truncateVisible(this.currentStep || "Working…", maxW - 24))} ${style.muted(`(${elapsed})`)}`;
-      lines.push(headerLine);
+      const headerLine = `${style.accent(frame)} ${who}${style.text(truncateVisible(oneLine(this.currentStep) || "Working…", Math.max(8, maxW - 24 - visibleWidth(hint))))} ${style.muted(`(${elapsed})${hint}`)}`;
+      lines.push(truncateVisible(headerLine, maxW));
 
       if (this.thinkingBuffer && !this.responseStarted) {
-        const thoughtLines = this.thinkingBuffer
+        const thoughtLines = sanitizeTerminalText(this.thinkingBuffer)
           .trim()
           .split(/\r?\n/)
           .filter((l) => l.trim().length > 0)
@@ -313,6 +326,14 @@ export class LiveView {
         lines.push(`  ${style.subtle(`✦ Thought for ${formatDuration(this.thinkingCollapsedMs)}`)}`);
       }
     }
+    return lines;
+  }
+
+  /** Team dashboard; empty when no team member has worked yet. */
+  teamLines(columns: number, frameIdx = this.frameIdx): string[] {
+    const lines: string[] = [];
+    const frame = SPINNER_FRAMES[frameIdx % SPINNER_FRAMES.length]!;
+    const maxW = Math.min(columns, 116);
 
     if (this.agents.size > 0 && (this.isActive || [...this.agents.values()].some((a) => a.status === "done" || a.status === "failed"))) {
       const agentLines: string[] = [];
@@ -334,14 +355,14 @@ export class LiveView {
         let statusText: string;
         if (a.status === "working") {
           const el = a.startedAt ? formatDuration(Date.now() - a.startedAt) : "0s";
-          const activity = a.lastTool ?? a.detail ?? a.phase ?? "working";
+          const activity = oneLine(a.lastTool ?? a.detail ?? a.phase ?? "working");
           statusText = `${style.warn("working")} ${style.subtle("·")} ${style.text(activity)} ${style.muted(`(${el})`)}`;
         } else if (a.status === "done") {
           const el = a.durationMs ? formatDuration(a.durationMs) : "";
-          const activity = a.detail ?? a.phase ?? "completed";
+          const activity = oneLine(a.detail ?? a.phase ?? "completed");
           statusText = `${style.success("done")} ${style.subtle("·")} ${style.muted(activity)}${el ? ` ${style.subtle(`(${el})`)}` : ""}`;
         } else if (a.status === "failed") {
-          statusText = `${style.error("failed")} ${style.subtle("·")} ${style.error(a.error ?? "error")}`;
+          statusText = `${style.error("failed")} ${style.subtle("·")} ${style.error(oneLine(a.error ?? "error"))}`;
         } else {
           statusText = style.subtle("ready");
         }
@@ -351,10 +372,10 @@ export class LiveView {
         `${workingCount} working · ${doneCount}/${this.agents.size} done`,
       );
       lines.push(
-        drawBox(style.brand(style.bold("Dev Team")), agentLines, {
+        ...drawBox(style.brand(style.bold("Dev Team")), agentLines, {
           columns: maxW,
           rightTitle: rightSummary,
-        }),
+        }).split("\n"),
       );
     }
 

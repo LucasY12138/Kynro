@@ -16,10 +16,18 @@ import {
   providerColor,
   style,
 } from "./tui/theme.js";
+import { COMMANDS } from "./tui/command-menu.js";
+import { renderMarkdown } from "./tui/markdown.js";
 import type { AgentLiveState } from "./tui/live-view.js";
 
 export interface RenderOptions {
   styled?: boolean;
+  /** Width available for styled output; defaults to the terminal's. */
+  columns?: number;
+}
+
+function widthOf(opts?: RenderOptions): number {
+  return opts?.columns ?? (process.stdout.columns || 88);
 }
 
 export function renderPrompt(snap: SessionSnapshot | null, styled = false): string {
@@ -97,30 +105,15 @@ export function renderHeader(snap: SessionSnapshot, columns = 80, opts?: RenderO
 
 export function renderHelp(opts?: RenderOptions): string {
   if (opts?.styled) {
-    const cmd = (c: string, desc: string) => `  ${padVisibleEnd(style.accent(c), 34)} ${style.muted(desc)}`;
-    const sections = [
-      style.bold(style.text("Session & Models")),
-      cmd("/model [provider[/model]]", "Inspect providers or switch active Master"),
-      cmd("/doctor", "Diagnose native CLIs, versions, logins & quotas"),
-      cmd("/connect [provider]", "Show official login instructions"),
-      cmd("/status  /usage  /resume [id]", "View session state, quotas, or resume saved session"),
-      "",
-      style.bold(style.text("Multi-Agent Dev Team")),
-      cmd("/dev [provider: role ...]", "Summon team & auto-open live agent monitor terminals"),
-      cmd("/agents  /team role <id> <role>", "Inspect team members or change role (planner/lead/…)"),
-      cmd("/plan [--auto <goal>|login]", "Create & validate an acyclic parallel task DAG"),
-      cmd("/run --ready | <taskId>", "Execute ready tasks in isolated worktrees"),
-      cmd("/review <taskId> <reviewerId>", "Run independent cross-review & apply verified diff"),
-      cmd("/chat /broadcast /discuss", "Direct message, broadcast, or bounded team discussion"),
-      "",
-      style.bold(style.text("Controls & Safety")),
-      cmd("/approve <id>  /deny <id>", "Approve or deny a pending policy-gated action"),
-      cmd("/background [min] --confirm", "Enable background mode with TTL consent"),
-      cmd("/settings [key val]", "View or update policy settings"),
-      cmd("/stop  /quit", "Cancel active turn or detach from session"),
-    ];
+    const sections = [...new Set(COMMANDS.map((c) => c.section))].flatMap((section, i) => [
+      ...(i > 0 ? [""] : []),
+      style.bold(section),
+      ...COMMANDS.filter((c) => c.section === section).map(
+        (c) => `  ${padVisibleEnd(style.accent(`${c.name}${c.args ? ` ${c.args}` : ""}`), 34)} ${style.muted(c.description)}`,
+      ),
+    ]);
     return drawBox(style.brand(style.bold("Kynro Commands")), sections, {
-      columns: process.stdout.columns || 88,
+      columns: widthOf(opts),
       rightTitle: style.subtle("Tab to autocomplete"),
     });
   }
@@ -161,7 +154,7 @@ export function renderHelp(opts?: RenderOptions): string {
 
 export function renderTeam(
   members: readonly TeamMember[],
-  opts?: RenderOptions & { liveStates?: readonly AgentLiveState[]; columns?: number },
+  opts?: RenderOptions & { liveStates?: readonly AgentLiveState[] },
 ): string {
   if (members.length === 0) {
     return opts?.styled
@@ -196,7 +189,7 @@ export function renderTeam(
       return `${icon} ${id} ${role} ${statusLabel}${wt}`;
     });
     return drawBox(style.brand(style.bold("Active Dev Team")), rows, {
-      columns: opts.columns ?? (process.stdout.columns || 88),
+      columns: widthOf(opts),
       rightTitle: style.muted(`${members.length} agent${members.length === 1 ? "" : "s"}`),
     });
   }
@@ -210,7 +203,7 @@ export function renderTeam(
   return lines.join("\n");
 }
 
-export function renderTasks(tasks: readonly TaskNode[], opts?: RenderOptions & { columns?: number }): string {
+export function renderTasks(tasks: readonly TaskNode[], opts?: RenderOptions): string {
   if (tasks.length === 0) {
     return opts?.styled
       ? style.muted("No tasks planned yet. Run ") + style.accent("/plan --auto <goal>") + style.muted(" or ") + style.accent("/plan login")
@@ -242,7 +235,7 @@ export function renderTasks(tasks: readonly TaskNode[], opts?: RenderOptions & {
     });
     const done = tasks.filter((t) => t.status === "verified").length;
     return drawBox(style.brand(style.bold("Task Graph")), rows, {
-      columns: opts.columns ?? (process.stdout.columns || 88),
+      columns: widthOf(opts),
       rightTitle: style.muted(`${done}/${tasks.length} verified`),
     });
   }
@@ -337,17 +330,25 @@ export function renderDoctor(probes: readonly ProbeResult[], columns = 80, opts?
 export function renderUsage(readings: readonly UsageReading[], opts?: RenderOptions): string {
   if (readings.length === 0) return "Usage: no provider readings recorded yet.";
   if (opts?.styled) {
-    const rows = readings.map((r) => {
+    const tone = (left: number) => (left > 30 ? style.success : left > 10 ? style.warn : style.error);
+    const rows = readings.flatMap((r) => {
+      const name = padVisibleEnd(providerColor(r.provider)(style.bold(r.provider)), 10);
       const pct =
         r.remainingPercent === null
           ? style.subtle("Unknown")
-          : r.remainingPercent > 30
-            ? style.success(`${r.remainingPercent}% remaining`)
-            : style.warn(`${r.remainingPercent}% remaining`);
-      return `${padVisibleEnd(providerColor(r.provider)(style.bold(r.provider)), 10)} ${pct}  ${style.subtle(`(${r.source})`)}`;
+          : tone(r.remainingPercent)(`${r.remainingPercent}% remaining`);
+      return [
+        `${name} ${pct}  ${style.subtle(`(${r.source})`)}`,
+        ...(r.windows ?? []).map((w) => {
+          const limit = padVisibleEnd(w.kind === "weekly" ? "weekly" : "5-hour", 7);
+          const left = padVisibleEnd(tone(w.remainingPercent)(`${w.remainingPercent}% left`), 9);
+          const reset = w.resetsAt ? `resets ${new Date(w.resetsAt).toLocaleString()}` : "";
+          return `  ${style.muted(limit)} ${left}  ${style.subtle([w.group, reset].filter(Boolean).join(" · "))}`;
+        }),
+      ];
     });
     return drawBox(style.brand(style.bold("Provider Usage & Quota")), rows, {
-      columns: process.stdout.columns || 88,
+      columns: widthOf(opts),
     });
   }
   const lines = ["Provider Usage & Quota:"];
@@ -367,7 +368,7 @@ export function renderApprovalCard(a: ApprovalRecord, opts?: RenderOptions): str
   if (opts?.styled) {
     const lines = [
       `${style.muted("Approval ID:")} ${style.bold(style.warn(a.id))}   ${style.muted("Requester:")} ${style.text(`${a.actorId} (epoch ${a.masterEpoch})`)}`,
-      `${style.muted("Action:")}      ${style.text(`${a.actionKind} → ${[a.command, ...a.args].join(" ")}`)}`,
+      `${style.muted("Action:")}      ${style.text(`${a.actionKind} → ${[a.command, ...a.args].join(" ").replace(/\n/g, "⏎")}`)}`,
       `${style.muted("Directory:")}   ${style.subtle(a.cwd)}`,
       `${style.muted("Scope:")}       ${style.text(a.scopeSummary)}`,
       `${style.muted("If denied:")}   ${style.subtle(a.denialConsequence)}`,
@@ -375,8 +376,10 @@ export function renderApprovalCard(a: ApprovalRecord, opts?: RenderOptions): str
       `${style.success(`/approve ${a.id}`)}   ${style.subtle("or")}   ${style.error(`/deny ${a.id} <reason>`)}`,
     ];
     return drawBox(style.warn(style.bold("⚠ Approval Required")), lines, {
-      columns: process.stdout.columns || 88,
+      columns: widthOf(opts),
       borderTone: style.warn,
+      // The user decides on this text, so nothing may be cut off.
+      wrap: true,
     });
   }
 
@@ -394,6 +397,15 @@ export function renderApprovalCard(a: ApprovalRecord, opts?: RenderOptions): str
 
 export function renderTurnSummary(summary: TurnSummary, opts?: RenderOptions): string {
   if (opts?.styled) {
+    const lines: string[] = [];
+    if (summary.responseText) lines.push(...renderMarkdown(summary.responseText, widthOf(opts)), "");
+    return [...lines, renderTurnFooter(summary, opts)].join("\n");
+  }
+  return renderPlainTurnSummary(summary);
+}
+
+/** Outcome of a turn without the response text: status, changes, tests and approvals. */
+export function renderTurnFooter(summary: TurnSummary, opts?: RenderOptions): string {
     const pCol = providerColor(summary.masterProvider);
     const pill =
       summary.status === "completed"
@@ -409,10 +421,6 @@ export function renderTurnSummary(summary: TurnSummary, opts?: RenderOptions): s
       lines.push(`${style.warn("⚡ Failover:")} ${style.text(summary.failoverNotice)}`);
       lines.push("");
     }
-    if (summary.responseText) {
-      lines.push(summary.responseText);
-      lines.push("");
-    }
 
     const meta = [
       pill,
@@ -420,7 +428,7 @@ export function renderTurnSummary(summary: TurnSummary, opts?: RenderOptions): s
       style.subtle(`epoch ${summary.masterEpoch}`),
       style.subtle(formatDuration(summary.durationMs)),
     ].join("  ");
-    lines.push(divider("", process.stdout.columns || 88));
+    lines.push(divider("", widthOf(opts)));
     lines.push(meta);
 
     if (summary.appliedChanges.length > 0) {
@@ -442,8 +450,9 @@ export function renderTurnSummary(summary: TurnSummary, opts?: RenderOptions): s
       }
     }
     return lines.join("\n");
-  }
+}
 
+function renderPlainTurnSummary(summary: TurnSummary): string {
   const statusTag =
     summary.status === "completed"
       ? "[DONE]"
@@ -491,7 +500,7 @@ export function renderSessionsList(sessions: readonly SessionSnapshot[], opts?: 
       return `${style.accent("•")} ${padVisibleEnd(style.bold(s.sessionId), 15)} ${padVisibleEnd(pCol(s.masterProvider ?? "none"), 9)} ${style.subtle(`epoch ${s.masterEpoch}`)}  ${style.muted(s.status)}  ${style.subtle(s.updatedAt)}`;
     });
     return drawBox(style.brand(style.bold("Saved Sessions")), rows, {
-      columns: process.stdout.columns || 88,
+      columns: widthOf(opts),
     });
   }
   const lines = ["Saved Sessions:"];

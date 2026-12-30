@@ -23,7 +23,7 @@ export class WorkerClient {
   private socket: Socket | null = null;
   private readonly pending = new Map<
     string,
-    { resolve: (res: WorkerResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }
+    { resolve: (res: WorkerResponse) => void; reject: (err: Error) => void; timer: NodeJS.Timeout | undefined }
   >();
   private readonly eventListeners = new Set<(event: SessionEvent) => void>();
 
@@ -89,6 +89,7 @@ export class WorkerClient {
   async call<T = unknown>(
     method: WorkerMethod,
     params?: Record<string, unknown>,
+    /** 0 waits until the worker answers or the socket closes. */
     timeoutMs = 125000,
   ): Promise<T> {
     if (!this.socket || this.socket.destroyed) {
@@ -105,10 +106,13 @@ export class WorkerClient {
     };
 
     const resp = await new Promise<WorkerResponse>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Worker RPC '${method}' timed out`));
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(`Worker RPC '${method}' timed out`));
+            }, timeoutMs)
+          : undefined;
       this.pending.set(id, { resolve, reject, timer });
       this.socket!.write(`${JSON.stringify(request)}\n`);
     });

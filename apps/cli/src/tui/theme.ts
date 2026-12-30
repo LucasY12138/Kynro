@@ -23,33 +23,157 @@ export function stripAnsi(text: string): string {
 }
 
 /**
- * Computes terminal display width of a string, accounting for ANSI escapes
- * and wide CJK / fullwidth characters.
+ * Makes untrusted text (model output, tool details, file names, provider errors) safe to print.
+ * Removes escape sequences, other control characters and bidirectional overrides; keeps \n and \t.
+ */
+export function sanitizeTerminalText(text: string): string {
+  return (
+    text
+      // OSC / DCS / SOS / PM / APC strings, including their payload
+      // eslint-disable-next-line no-control-regex
+      .replace(/(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g, "")
+      // CSI sequences
+      // eslint-disable-next-line no-control-regex
+      .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, "")
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b[ -/]*[0-~]?/g, "")
+      .replace(/\r\n?/g, "\n")
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "")
+  );
+}
+
+/** Applies `sanitizeTerminalText` to every string in a JSON-like value. */
+export function sanitizeDeep<T>(value: T): T {
+  if (typeof value === "string") return sanitizeTerminalText(value) as T;
+  if (Array.isArray(value)) return value.map((v) => sanitizeDeep(v)) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, sanitizeDeep(v)])) as T;
+  }
+  return value;
+}
+
+/** Collapses text to one line for status rows. */
+export function oneLine(text: string): string {
+  return sanitizeTerminalText(text).replace(/\s+/g, " ").trim();
+}
+
+const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+export function graphemes(text: string): string[] {
+  // eslint-disable-next-line no-control-regex
+  if (/^[\x00-\x7f]*$/.test(text)) return [...text];
+  return Array.from(segmenter.segment(text), (s) => s.segment);
+}
+
+function isWide(code: number): boolean {
+  return (
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0x303e) ||
+    (code >= 0x3041 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0xa4cf) ||
+    (code >= 0xa960 && code <= 0xa97f) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe10 && code <= 0xfe19) ||
+    (code >= 0xfe30 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x20000 && code <= 0x3fffd)
+  );
+}
+
+function graphemeWidth(g: string): number {
+  const code = g.codePointAt(0) ?? 0;
+  if (code < 0x20 || (code >= 0x7f && code < 0xa0)) return 0;
+  if (code < 0x7f && g.length === 1) return 1;
+  if (/^[\p{Mn}\p{Me}\p{Cf}]/u.test(g)) return 0;
+  if (isWide(code) || /^\p{Emoji_Presentation}/u.test(g) || g.includes("\ufe0f")) return 2;
+  return 1;
+}
+
+/**
+ * Computes terminal display width of a string, accounting for ANSI escapes,
+ * wide CJK / fullwidth characters, combining marks and emoji sequences.
  */
 export function visibleWidth(text: string): number {
   const plain = stripAnsi(text);
+  if (/^[\x20-\x7e]*$/.test(plain)) return plain.length;
   let width = 0;
-  for (const ch of plain) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (
-      (code >= 0x1100 && code <= 0x115f) ||
-      (code >= 0x2e80 && code <= 0x303e) ||
-      (code >= 0x3041 && code <= 0x33ff) ||
-      (code >= 0x3400 && code <= 0x4dbf) ||
-      (code >= 0x4e00 && code <= 0xa4cf) ||
-      (code >= 0xac00 && code <= 0xd7a3) ||
-      (code >= 0xf900 && code <= 0xfaff) ||
-      (code >= 0xfe10 && code <= 0xfe6f) ||
-      (code >= 0xff00 && code <= 0xff60) ||
-      (code >= 0xffe0 && code <= 0xffe6) ||
-      (code >= 0x1f300 && code <= 0x1f9ff)
-    ) {
-      width += 2;
-    } else {
-      width += 1;
-    }
-  }
+  for (const g of graphemes(plain)) width += graphemeWidth(g);
   return width;
+}
+
+interface Cell {
+  text: string;
+  width: number;
+  sgr: string;
+}
+
+function toCells(line: string): Cell[] {
+  const cells: Cell[] = [];
+  let sgr = "";
+  // eslint-disable-next-line no-control-regex
+  for (const part of line.split(/(\x1b\[[0-9;]*m)/)) {
+    if (part.startsWith(ESC) && part.endsWith("m")) {
+      sgr = part === RESET || part === "\x1b[m" ? "" : sgr + part;
+      continue;
+    }
+    for (const g of graphemes(part)) cells.push({ text: g, width: graphemeWidth(g), sgr });
+  }
+  return cells;
+}
+
+function fromCells(cells: readonly Cell[]): string {
+  let out = "";
+  let sgr = "";
+  for (const c of cells) {
+    if (c.sgr !== sgr) {
+      if (sgr) out += RESET;
+      out += c.sgr;
+      sgr = c.sgr;
+    }
+    out += c.text;
+  }
+  return sgr ? out + RESET : out;
+}
+
+/** Word-wraps styled text to `width` columns. Long words and CJK text break anywhere. */
+export function wrapVisible(text: string, width: number): string[] {
+  const max = Math.max(2, width);
+  const out: string[] = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\t/g, "    ");
+    if (visibleWidth(line) <= max) {
+      out.push(line);
+      continue;
+    }
+    let row: Cell[] = [];
+    let rowWidth = 0;
+    let breakAt = -1;
+    for (const cell of toCells(line)) {
+      if (rowWidth + cell.width > max) {
+        if (cell.text === " ") {
+          out.push(fromCells(row));
+          row = [];
+          rowWidth = 0;
+          breakAt = -1;
+          continue;
+        }
+        const cut = breakAt > 0 ? breakAt : row.length;
+        const rest = row.slice(cut);
+        out.push(fromCells(row.slice(0, cut)).trimEnd());
+        row = rest;
+        rowWidth = rest.reduce((n, c) => n + c.width, 0);
+        breakAt = -1;
+      }
+      row.push(cell);
+      rowWidth += cell.width;
+      if ((cell.text === " " && row.some((c) => c.text !== " ")) || (cell.width === 2)) breakAt = row.length;
+    }
+    if (row.length > 0) out.push(fromCells(row));
+  }
+  return out;
 }
 
 export function padVisibleEnd(text: string, targetWidth: number): string {
@@ -58,23 +182,41 @@ export function padVisibleEnd(text: string, targetWidth: number): string {
   return text + " ".repeat(targetWidth - w);
 }
 
+/** Shortens text to `maxWidth` columns, keeping its styling. */
 export function truncateVisible(text: string, maxWidth: number): string {
-  if (maxWidth <= 1) return "";
+  if (maxWidth <= 0) return "";
   if (visibleWidth(text) <= maxWidth) return text;
-  const plain = stripAnsi(text);
-  let out = "";
+  const kept: Cell[] = [];
   let w = 0;
-  for (const ch of plain) {
-    const cw = visibleWidth(ch);
-    if (w + cw > maxWidth - 1) break;
-    out += ch;
-    w += cw;
+  for (const cell of toCells(text)) {
+    if (w + cell.width > maxWidth - 1) break;
+    kept.push(cell);
+    w += cell.width;
   }
-  return `${out}…`;
+  kept.push({ text: "…", width: 1, sgr: kept.at(-1)?.sgr ?? "" });
+  return fromCells(kept);
+}
+
+type ColorDepth = "none" | "256" | "truecolor";
+
+export function colorDepth(env: NodeJS.ProcessEnv = process.env): ColorDepth {
+  if (env.NO_COLOR || env.FORCE_COLOR === "0") return "none";
+  if (/truecolor|24bit/i.test(env.COLORTERM ?? "") || env.FORCE_COLOR === "3") return "truecolor";
+  return "256";
+}
+
+function colorCode(layer: 38 | 48, [r, g, b]: readonly [number, number, number]): string {
+  if (colorDepth() === "truecolor") return `${layer};2;${r};${g};${b}`;
+  const cube = (v: number) => (v < 48 ? 0 : v < 115 ? 1 : Math.floor((v - 35) / 40));
+  return `${layer};5;${16 + 36 * cube(r) + 6 * cube(g) + cube(b)}`;
 }
 
 function wrap(code: string, text: string): string {
   return `${ESC}${code}m${text}${RESET}`;
+}
+
+function color(rgb: readonly [number, number, number]): (s: string) => string {
+  return (s) => (colorDepth() === "none" ? s : wrap(colorCode(38, rgb), s));
 }
 
 export const style = {
@@ -82,31 +224,34 @@ export const style = {
   dim: (s: string) => wrap("2", s),
   italic: (s: string) => wrap("3", s),
   underline: (s: string) => wrap("4", s),
-  // Modern muted palette (24-bit RGB works in Terminal.app, iTerm2, VS Code, tmux, Ghostty)
-  brand: (s: string) => wrap("38;2;129;140;248", s), // Indigo-400
-  accent: (s: string) => wrap("38;2;56;189;248", s), // Sky-400
-  success: (s: string) => wrap("38;2;52;211;153", s), // Emerald-400
-  warn: (s: string) => wrap("38;2;251;191;36", s), // Amber-400
-  error: (s: string) => wrap("38;2;248;113;113", s), // Red-400
-  muted: (s: string) => wrap("38;2;148;163;184", s), // Slate-400
-  subtle: (s: string) => wrap("38;2;100;116;139", s), // Slate-500
-  border: (s: string) => wrap("38;2;71;85;105", s), // Slate-600
-  text: (s: string) => wrap("38;2;226;232;240", s), // Slate-200
+  // Mid-tones that stay readable on both dark and light terminal backgrounds.
+  brand: color([99, 102, 241]),
+  accent: color([2, 132, 199]),
+  success: color([5, 150, 105]),
+  warn: color([217, 119, 6]),
+  error: color([239, 68, 68]),
+  muted: color([113, 125, 145]),
+  subtle: color([113, 125, 145]),
+  border: color([113, 125, 145]),
+  // Body text uses the terminal's own foreground color.
+  text: (s: string) => s,
   // Provider signature colors
-  codex: (s: string) => wrap("38;2;52;211;153", s), // Emerald
-  claude: (s: string) => wrap("38;2;251;146;60", s), // Orange/Terracotta
-  agy: (s: string) => wrap("38;2;56;189;248", s), // Electric Sky Blue
-  // Pills (subtle dark tint bg + crisp fg)
+  codex: color([5, 150, 105]),
+  claude: color([234, 88, 12]),
+  agy: color([2, 132, 199]),
+  // Pills carry their own background, so they do not depend on the terminal theme.
   pill: (label: string, tone: "brand" | "success" | "warn" | "error" | "muted" | "accent") => {
-    const map: Record<typeof tone, string> = {
-      brand: "48;2;49;46;129;38;2;199;210;254;1",
-      accent: "48;2;12;74;110;38;2;186;230;253;1",
-      success: "48;2;6;78;59;38;2;167;243;208;1",
-      warn: "48;2;120;53;15;38;2;253;230;138;1",
-      error: "48;2;127;29;29;38;2;254;202;202;1",
-      muted: "48;2;30;41;59;38;2;203;213;225",
+    if (colorDepth() === "none") return `[${label}]`;
+    const map: Record<typeof tone, [readonly [number, number, number], readonly [number, number, number]]> = {
+      brand: [[49, 46, 129], [199, 210, 254]],
+      accent: [[12, 74, 110], [186, 230, 253]],
+      success: [[6, 78, 59], [167, 243, 208]],
+      warn: [[120, 53, 15], [253, 230, 138]],
+      error: [[127, 29, 29], [254, 202, 202]],
+      muted: [[30, 41, 59], [203, 213, 225]],
     };
-    return wrap(map[tone], ` ${label} `);
+    const [bg, fg] = map[tone];
+    return wrap(`${colorCode(48, bg)};${colorCode(38, fg)};1`, ` ${label} `);
   },
 };
 
@@ -135,14 +280,16 @@ export function formatDuration(ms: number): string {
 export function drawBox(
   title: string,
   bodyLines: readonly string[],
-  opts: { columns?: number; borderTone?: (s: string) => string; rightTitle?: string } = {},
+  opts: { columns?: number; borderTone?: (s: string) => string; rightTitle?: string; wrap?: boolean } = {},
 ): string {
-  const cols = Math.max(48, Math.min(opts.columns ?? (process.stdout.columns || 88), 116));
+  const cols = Math.max(12, Math.min(opts.columns ?? (process.stdout.columns || 88), 116));
   const innerWidth = cols - 4;
   const b = opts.borderTone ?? style.border;
 
-  const titleSeg = title ? ` ${title} ` : "";
-  const rightSeg = opts.rightTitle ? ` ${opts.rightTitle} ` : "";
+  const titleSeg = title ? ` ${truncateVisible(title, cols - 6)} ` : "";
+  const wantedRight = opts.rightTitle ? ` ${opts.rightTitle} ` : "";
+  // Drop the right title rather than overflow a narrow terminal.
+  const rightSeg = visibleWidth(titleSeg) + visibleWidth(wantedRight) <= cols - 4 ? wantedRight : "";
   const used = visibleWidth(titleSeg) + visibleWidth(rightSeg);
   const fill = Math.max(1, cols - 3 - used);
 
@@ -153,7 +300,8 @@ export function drawBox(
     rightSeg +
     b("╮");
 
-  const middle = bodyLines.map((raw) => {
+  const rows = opts.wrap ? bodyLines.flatMap((l) => wrapVisible(l, innerWidth)) : bodyLines;
+  const middle = rows.map((raw) => {
     const clipped = visibleWidth(raw) > innerWidth ? truncateVisible(raw, innerWidth) : raw;
     const padded = padVisibleEnd(clipped, innerWidth);
     return `${b("│")} ${padded} ${b("│")}`;
@@ -164,9 +312,9 @@ export function drawBox(
 }
 
 export function divider(label = "", columns = 80): string {
-  const cols = Math.max(40, Math.min(columns, 116));
+  const cols = Math.max(4, Math.min(columns, 116));
   if (!label) return style.border("─".repeat(cols));
-  const tag = ` ${label} `;
-  const rem = Math.max(2, cols - visibleWidth(tag) - 2);
+  const tag = ` ${truncateVisible(label, cols - 6)} `;
+  const rem = Math.max(0, cols - visibleWidth(tag) - 2);
   return `${style.border("──")}${tag}${style.border("─".repeat(rem))}`;
 }

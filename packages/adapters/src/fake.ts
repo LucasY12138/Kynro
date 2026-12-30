@@ -29,6 +29,7 @@ export interface FakeAdapterOptions {
   loginVerified?: boolean;
   remainingPercent?: number | null;
   overageRisk?: UsageReading["overageRisk"];
+  windows?: UsageReading["windows"];
   canResumeSession?: boolean;
   tierOverride?: ProviderCapabilities["tier"];
   onTurn?: FakeTurnHandler;
@@ -179,6 +180,7 @@ export class FakeAdapter implements AgentAdapter {
       usedPercent: remaining === null ? null : 100 - remaining,
       summary: remaining === null ? "Unknown" : `${remaining}% remaining`,
       overageRisk: this.opts.overageRisk ?? "none_known",
+      ...(this.opts.windows ? { windows: this.opts.windows } : {}),
     };
   }
 

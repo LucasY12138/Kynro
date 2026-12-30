@@ -30,3 +30,15 @@
 ## Non-Git directory
 
 - Multi-agent parallel worktrees require a Git repository with at least one commit. In non-Git folders, Kynro automatically restricts execution to single-agent or read-only mode.
+
+## Selecting text or scrolling in full-screen mode
+
+- Kynro captures the mouse so that the wheel scrolls the conversation. To select text, hold `Option` (iTerm2, VS Code on macOS), `Fn` (Terminal.app) or `Shift` (most Linux terminals) while dragging.
+- `KYNRO_MOUSE=off kynro` leaves the mouse to the terminal; scroll with `PgUp` / `PgDn`.
+- `kynro --no-alt-screen` prints inline and keeps everything in the terminal's scrollback.
+
+## An agent shows `—` or `outdated` below the prompt
+
+- `—` means the provider has not reported that limit. Claude Code reports limits only during a turn.
+- `outdated` means the last refresh failed; Kynro keeps showing the previous figures and retries after each command and every five minutes.
+- An agent that is not listed is not installed or not signed in. Run `/doctor`.

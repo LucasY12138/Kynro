@@ -10,6 +10,7 @@ import type {
   AgentAdapter,
   ProbeResult,
 } from "./types.js";
+import { parseCodexUsage, unknownUsage } from "./usage.js";
 
 const CLIENT_INFO = { name: "kynro", version: "0.1.0-alpha.0" };
 const CODEX_ARGS = ["app-server", "--forced-login-method", "chatgpt", "--stdio"];
@@ -36,8 +37,10 @@ export class CodexAdapter implements AgentAdapter {
     });
   }
 
-  private detectVersion(cwd: string): { found: boolean; version: string | null; error?: string } {
-    const res = runSafeCli(this.binary, ["--version"], cwd);
+  private async detectVersion(
+    cwd: string,
+  ): Promise<{ found: boolean; version: string | null; error?: string }> {
+    const res = await runSafeCli(this.binary, ["--version"], cwd);
     if (!res.ok) {
       return { found: res.code !== "ENOENT", version: null, error: res.message };
     }
@@ -67,7 +70,7 @@ export class CodexAdapter implements AgentAdapter {
 
   async probe(): Promise<ProbeResult> {
     const issues: string[] = [];
-    const verInfo = this.detectVersion(this.defaultCwd);
+    const verInfo = await this.detectVersion(this.defaultCwd);
     if (!verInfo.found || !verInfo.version) {
       issues.push(verInfo.error ?? "codex CLI not found on PATH.");
       const caps = evaluateCapabilities({
@@ -86,7 +89,7 @@ export class CodexAdapter implements AgentAdapter {
         loginStatus: "unknown",
         loginDetails: "CLI unavailable",
         capabilities: caps,
-        usage: this.unknownUsage("CLI unavailable"),
+        usage: unknownUsage("codex", "CLI unavailable"),
         issues,
         connectHint: getConnectGuidance("codex"),
       };
@@ -94,7 +97,7 @@ export class CodexAdapter implements AgentAdapter {
 
     let loginVerified = false;
     let loginDetails = "Not authenticated";
-    let usage = this.unknownUsage("Quota unavailable");
+    let usage = unknownUsage("codex", "Quota unavailable");
     const ch = spawnJsonRpcChannel(this.binary, CODEX_ARGS, {
       cwd: this.defaultCwd,
       protocol: "jsonrpc",
@@ -113,22 +116,7 @@ export class CodexAdapter implements AgentAdapter {
       }
 
       try {
-        const rateRes = (await ch.request("account/rateLimits/read", {})) as {
-          rateLimits?: { primary?: { usedPercent?: number }; secondary?: { usedPercent?: number } };
-        };
-        const used = rateRes?.rateLimits?.primary?.usedPercent;
-        if (typeof used === "number") {
-          const remaining = Math.max(0, Math.min(100, 100 - used));
-          usage = {
-            provider: "codex",
-            source: "provider_api",
-            reportedAt: new Date().toISOString(),
-            remainingPercent: remaining,
-            usedPercent: used,
-            summary: `${remaining}% primary remaining (used ${used}%)`,
-            overageRisk: "none_known",
-          };
-        }
+        usage = parseCodexUsage(await ch.request("account/rateLimits/read", {}));
       } catch {
         // leave usage as unknown
       }
@@ -169,7 +157,7 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async start(opts: AdapterStartOptions): Promise<AdapterSessionHandle> {
-    if (!this.cachedVersion) this.detectVersion(opts.cwd);
+    if (!this.cachedVersion) await this.detectVersion(opts.cwd);
     const ch = await this.ensureChannel(opts.cwd);
     const res = (await ch.request("thread/start", {
       cwd: opts.cwd,
@@ -192,7 +180,7 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async resume(nativeSessionRef: string, opts: AdapterStartOptions): Promise<AdapterSessionHandle> {
-    if (!this.cachedVersion) this.detectVersion(opts.cwd);
+    if (!this.cachedVersion) await this.detectVersion(opts.cwd);
     const ch = await this.ensureChannel(opts.cwd);
     try {
       await ch.request("thread/resume", {
@@ -384,31 +372,20 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async readUsage(): Promise<UsageReading> {
-    if (!this.channel || this.channel.isClosed) {
-      const p = await this.probe();
-      return p.usage;
-    }
+    const shared = this.channel && !this.channel.isClosed ? this.channel : null;
+    let ch = shared;
     try {
-      const rateRes = (await this.channel.request("account/rateLimits/read", {})) as {
-        rateLimits?: { primary?: { usedPercent?: number } };
-      };
-      const used = rateRes?.rateLimits?.primary?.usedPercent;
-      if (typeof used === "number") {
-        const remaining = Math.max(0, Math.min(100, 100 - used));
-        return {
-          provider: "codex",
-          source: "provider_api",
-          reportedAt: new Date().toISOString(),
-          remainingPercent: remaining,
-          usedPercent: used,
-          summary: `${remaining}% primary remaining (used ${used}%)`,
-          overageRisk: "none_known",
-        };
+      if (!ch) {
+        ch = spawnJsonRpcChannel(this.binary, CODEX_ARGS, { cwd: this.defaultCwd, protocol: "jsonrpc" });
+        await ch.request("initialize", { clientInfo: CLIENT_INFO }, 20000);
+        ch.send({ method: "initialized" });
       }
+      return parseCodexUsage(await ch.request("account/rateLimits/read", {}));
     } catch {
-      // fall through
+      return unknownUsage("codex", "Unable to read Codex rate limits");
+    } finally {
+      if (ch && !shared) await ch.close();
     }
-    return this.unknownUsage("Unable to read Codex rate limits");
   }
 
   async close(): Promise<void> {
@@ -418,17 +395,5 @@ export class CodexAdapter implements AgentAdapter {
     }
     this.threadId = null;
     this.activeTurnId = null;
-  }
-
-  private unknownUsage(summary: string): UsageReading {
-    return {
-      provider: "codex",
-      source: "unknown",
-      reportedAt: new Date().toISOString(),
-      remainingPercent: null,
-      usedPercent: null,
-      summary,
-      overageRisk: "unknown",
-    };
   }
 }

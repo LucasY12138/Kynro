@@ -377,6 +377,7 @@ export class SessionWorker {
         return {
           snapshot: this.core.getSnapshot(),
           events: this.store.getEventsSince(this.sessionId, fromSeq),
+          turns: this.store.listTurns(this.sessionId, 50),
         };
       }
 
@@ -412,7 +413,10 @@ export class SessionWorker {
         return this.core.doctor();
 
       case "usage.read":
-        return this.core.readUsage();
+        return this.core.readUsage({
+          ...(Array.isArray(params.providers) ? { providers: params.providers.map(String) } : {}),
+          background: params.background === true,
+        });
 
       case "master.switch": {
         const provider = String(params.provider ?? "") as ProviderId;
@@ -448,7 +452,7 @@ export class SessionWorker {
       }
 
       case "turn.cancel": {
-        await this.core.cancelActiveTurn();
+        await Promise.all([this.core.cancelActiveTurn(), this.team.cancelActive()]);
         return { cancelled: true };
       }
 
@@ -503,7 +507,10 @@ export class SessionWorker {
       }
 
       case "plan.create": {
-        if (typeof params.goal === "string") return this.team.plan(params.goal);
+        if (typeof params.goal === "string") {
+          const { goal } = params;
+          return this.team.cancellable(() => this.team.plan(goal));
+        }
         const tasks = Array.isArray(params.tasks) ? (params.tasks as ProposedTask[]) : [];
         return this.planner.proposeAndValidatePlan(tasks);
       }
@@ -521,14 +528,14 @@ export class SessionWorker {
         const from = String(params.from ?? "user");
         const to = String(params.to ?? "");
         const body = String(params.body ?? "");
-        return this.team.send({
+        return this.team.cancellable(() => this.team.send({
           from,
           recipients: [to],
           body,
           ...(typeof params.threadId === "string" ? { threadId: params.threadId } : {}),
           ...(typeof params.taskId === "string" ? { taskId: params.taskId } : {}),
           ...(typeof params.dataTag === "string" ? { dataTag: params.dataTag } : {}),
-        });
+        }));
       }
 
       case "message.broadcast": {
@@ -538,12 +545,12 @@ export class SessionWorker {
         const recipients = Array.isArray(params.recipients)
           ? (params.recipients as string[])
           : members.map((m) => m.instanceId);
-        return this.team.send({
+        return this.team.cancellable(() => this.team.send({
           from,
           recipients,
           body,
           kind: "broadcast",
-        });
+        }));
       }
 
       case "message.discuss": {
@@ -552,22 +559,26 @@ export class SessionWorker {
         const members = this.planner.listMembers();
         if (!members.length) throw new Error("Use /dev to initialize a team first");
         const participants = members.map(m => m.instanceId);
-        return this.comms.runBoundedDiscussion({
+        return this.team.cancellable(() => this.comms.runBoundedDiscussion({
           topic,
           participants,
           maxRounds,
           respond: (participant, round, history) => this.team.ask(participant, JSON.stringify({
             topic, round, history: history.map(({ from, body }) => ({ from, body })),
           })),
-        });
+        }));
       }
 
       case "task.run":
-        if (params.taskId === "--ready") return this.team.runReady();
-        return this.team.run(String(params.taskId ?? ""), Array.isArray(params.paths) ? params.paths.map(String) : []);
+        if (params.taskId === "--ready") return this.team.cancellable(() => this.team.runReady());
+        return this.team.cancellable(() =>
+          this.team.run(String(params.taskId ?? ""), Array.isArray(params.paths) ? params.paths.map(String) : []),
+        );
 
       case "review.run":
-        return this.team.review(String(params.taskId ?? ""), String(params.reviewerInstanceId ?? ""));
+        return this.team.cancellable(() =>
+          this.team.review(String(params.taskId ?? ""), String(params.reviewerInstanceId ?? "")),
+        );
 
       case "background.enable": {
         const confirmed = params.confirmed === true;
