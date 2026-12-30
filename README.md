@@ -146,12 +146,14 @@ Kynro opens full screen, so you see only the new session. Your earlier terminal 
 | Key | Action |
 | --- | --- |
 | `Enter` / `Ctrl+J` | Send / insert a new line (`Shift+Enter` too, where the terminal supports it) |
-| `/` | Open the command menu; `↑` `↓` choose, `Tab` completes |
+| `/` | Search by name or purpose. Use `↑` `↓` to choose, `Enter` to select and `Tab` to complete |
 | `↑` `↓` | Previous prompts (saved in `.kynro/history`, with recognized secrets redacted) |
 | `Esc` or `Ctrl+C` | Interrupt the running turn or team task |
 | `y` / `n` / `Esc` | Allow, deny or postpone a pending approval |
 | Mouse wheel, `PgUp` / `PgDn` | Scroll the conversation |
 | `Ctrl+C` twice, or `Ctrl+D` | Exit |
+
+If the selected agent is unavailable, press `Enter` to choose an agent or see setup steps. Your draft stays in the prompt until you send it. Try searching for `/login` to find `/connect` or `/history` to find `/resume`. The full-screen session picker filters by request, agent and session ID. Use `/approvals` to revisit postponed decisions.
 
 To keep output in the terminal's own scrollback instead, use `kynro --no-alt-screen` or set `KYNRO_ALT_SCREEN=never`. Kynro does this automatically in Zellij and in terminals smaller than 40×10. Set `KYNRO_MOUSE=off` to select text without holding a modifier key.
 
@@ -175,6 +177,8 @@ kynro> /usage
 `/model` on its own opens a menu of your signed-in agents and the models each account offers; `/model <provider>/<model>` switches directly. Every switch runs a preflight check (login status, project `allowedProviders`, capability matrix, and budget/overage guard). If preflight fails, your current Master stays active and unchanged.
 
 ### 4. Multi-Agent Team (`/dev`), DAG Planning & Cross-Review
+
+Watch progress in the main terminal by default. Start Kynro with `kynro --monitors` for separate agent monitors on macOS or tmux. Use `/dev --no-terminal` with explicit roles to skip them for a single team.
 
 In full screen you only need `/dev`: choose a team and, if you like, a model for each member, describe the goal, and Kynro then offers each next step as a menu (run, view, change, reassign, review or discard). `Esc` closes a menu and `/tasks` reopens it. In inline mode, Kynro prints the next command instead.
 
@@ -252,7 +256,7 @@ kynro --session <sessionId>
 | **Master & Settings** | `/model [provider[/model]]`, `/settings [forbid-extra-cost on\|off \| allow-experimental on\|off \| allow-provider <name>]` |
 | **Team & Planning** | `/dev [provider[/model][:role] ...]`, `/agents`, `/team [model\|role <instanceId> <value>]`, `/role [add <name> <mode> <text>\|remove <name>]`, `/solo <message>`, `/plan [--auto <goal>\|--show\|--discard\|login\|<task>]`, `/assign <taskId> <instanceId>`, `/tasks` |
 | **Messaging & Review** | `/chat <instanceId> <msg>`, `/broadcast <msg>`, `/discuss <topic>`, `/review <taskId> <reviewerId>` |
-| **Approvals & Lifecycle** | `/approve <id>`, `/deny <id> [reason]`, `/background [minutes] --confirm`, `/resume [sessionId]`, `/stop`, `/quit` |
+| **Approvals & Lifecycle** | `/approvals`, `/approve <id>`, `/deny <id> [reason]`, `/background [minutes] --confirm`, `/resume [sessionId]`, `/stop`, `/quit` |
 
 ---
 

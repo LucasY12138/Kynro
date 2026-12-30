@@ -706,7 +706,10 @@ export class TeamExecution {
         if (!applied.ok) throw new Error(applied.reason);
       },
     });
-    return { ...result, comments: review.comments };
+    return {
+      ...result, comments: review.comments,
+      ...(result.verified ? { appliedPaths: diff.changes.map((change) => change.path) } : {}),
+    };
   }
 }
 

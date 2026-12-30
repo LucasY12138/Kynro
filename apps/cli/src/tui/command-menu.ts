@@ -4,38 +4,90 @@ export interface CommandInfo {
   name: string;
   args: string;
   description: string;
+  aliases?: readonly string[];
   section: "Session & Models" | "Multi-Agent Dev Team" | "Controls & Safety";
 }
 
 /** Every slash command; shared by the menu, tab completion and /help. */
 export const COMMANDS: readonly CommandInfo[] = [
-  { name: "/model", args: "[provider[/model]]", description: "Choose the Master agent and its model", section: "Session & Models" },
-  { name: "/doctor", args: "", description: "Diagnose native CLIs, versions, logins & quotas", section: "Session & Models" },
-  { name: "/connect", args: "[provider]", description: "Show official login instructions", section: "Session & Models" },
-  { name: "/status", args: "", description: "Show session state, team and approvals", section: "Session & Models" },
-  { name: "/usage", args: "", description: "Show 5-hour and weekly limits per provider", section: "Session & Models" },
-  { name: "/resume", args: "[sessionId]", description: "List saved sessions or resume one", section: "Session & Models" },
-  { name: "/dev", args: "[provider[/model]:role ...]", description: "Choose a team & open live agent monitors", section: "Multi-Agent Dev Team" },
+  { name: "/model", args: "[provider[/model]]", description: "Change AI agent or model", aliases: ["switch", "llm"], section: "Session & Models" },
+  { name: "/doctor", args: "", description: "Check installation and login", aliases: ["diagnose", "check"], section: "Session & Models" },
+  { name: "/connect", args: "[provider]", description: "Set up an AI agent", aliases: ["login", "signin", "install"], section: "Session & Models" },
+  { name: "/status", args: "", description: "View session and permissions", aliases: ["workspace"], section: "Session & Models" },
+  { name: "/usage", args: "", description: "Check remaining limits", aliases: ["quota", "limits"], section: "Session & Models" },
+  { name: "/resume", args: "[sessionId]", description: "Continue previous work", aliases: ["history", "sessions"], section: "Session & Models" },
+  { name: "/dev", args: "[provider[/model]:role ...]", description: "Start a development team", aliases: ["build", "collaborate"], section: "Multi-Agent Dev Team" },
   { name: "/agents", args: "", description: "List team members", section: "Multi-Agent Dev Team" },
-  { name: "/team", args: "[model|role <id> <value>]", description: "Change a member's model or role", section: "Multi-Agent Dev Team" },
-  { name: "/role", args: "[add|remove <name> ...]", description: "Create and edit your own roles", section: "Multi-Agent Dev Team" },
-  { name: "/solo", args: "<message>", description: "Ask the Master directly, without the team", section: "Multi-Agent Dev Team" },
-  { name: "/plan", args: "[--auto <goal> | --show]", description: "Write a detailed plan, or show it", section: "Multi-Agent Dev Team" },
+  { name: "/team", args: "[model|role <id> <value>]", description: "Change roles or models", aliases: ["members"], section: "Multi-Agent Dev Team" },
+  { name: "/role", args: "[add|remove <name> ...]", description: "Manage custom roles", section: "Multi-Agent Dev Team" },
+  { name: "/solo", args: "<message>", description: "Ask without using the team", section: "Multi-Agent Dev Team" },
+  { name: "/plan", args: "[--auto <goal> | --show]", description: "Plan a change", aliases: ["goal"], section: "Multi-Agent Dev Team" },
   { name: "/assign", args: "[taskId instanceId]", description: "Assign a task and reserve its files", section: "Multi-Agent Dev Team" },
-  { name: "/tasks", args: "", description: "Show tasks and choose the next step", section: "Multi-Agent Dev Team" },
-  { name: "/run", args: "[--ready | <taskId>]", description: "Execute ready tasks in isolated worktrees", section: "Multi-Agent Dev Team" },
-  { name: "/review", args: "[taskId reviewerId]", description: "Cross-review & apply a verified diff", section: "Multi-Agent Dev Team" },
+  { name: "/tasks", args: "", description: "View progress and next steps", aliases: ["progress"], section: "Multi-Agent Dev Team" },
+  { name: "/run", args: "[--ready | <taskId>]", description: "Run tasks in isolated copies", aliases: ["execute"], section: "Multi-Agent Dev Team" },
+  { name: "/review", args: "[taskId reviewerId]", description: "Review and apply changes", aliases: ["diff"], section: "Multi-Agent Dev Team" },
   { name: "/chat", args: "<instanceId> <message>", description: "Message one team member", section: "Multi-Agent Dev Team" },
   { name: "/broadcast", args: "<message>", description: "Message the whole team", section: "Multi-Agent Dev Team" },
-  { name: "/discuss", args: "<topic>", description: "Run a bounded team discussion", section: "Multi-Agent Dev Team" },
+  { name: "/discuss", args: "<topic>", description: "Discuss a topic with the team", section: "Multi-Agent Dev Team" },
+  { name: "/approvals", args: "", description: "Review pending actions", aliases: ["pending"], section: "Controls & Safety" },
   { name: "/approve", args: "<id>", description: "Approve a pending action", section: "Controls & Safety" },
   { name: "/deny", args: "<id> [reason]", description: "Deny a pending action", section: "Controls & Safety" },
-  { name: "/background", args: "[min] --confirm", description: "Keep working after you disconnect", section: "Controls & Safety" },
-  { name: "/settings", args: "[key value]", description: "View or update policy settings", section: "Controls & Safety" },
+  { name: "/background", args: "[min] --confirm", description: "Keep working after exit", section: "Controls & Safety" },
+  { name: "/settings", args: "[key value]", description: "Manage project permissions", aliases: ["config", "policy"], section: "Controls & Safety" },
   { name: "/help", args: "", description: "Show all commands", section: "Controls & Safety" },
   { name: "/stop", args: "", description: "Stop the session and exit", section: "Controls & Safety" },
   { name: "/quit", args: "", description: "Detach from the session and exit", section: "Controls & Safety" },
 ];
+
+/** Suggest a single edit or transposition. A typo must never execute a command. */
+export function suggestCommand(input: string): string | undefined {
+  if (input.length < 4 || input.length > 16) return;
+  return COMMANDS.find(({ name }) => {
+    if (Math.abs(name.length - input.length) > 1) return false;
+    let i = 0;
+    while (i < input.length && input[i] === name[i]) i++;
+    if (name.length !== input.length) {
+      const [long, short] = name.length > input.length ? [name, input] : [input, name];
+      return long.slice(i + 1) === short.slice(i);
+    }
+    return name.slice(i + 1) === input.slice(i + 1) ||
+      (name[i] === input[i + 1] && name[i + 1] === input[i] && name.slice(i + 2) === input.slice(i + 2));
+  })?.name;
+}
+
+export interface MenuContext {
+  needsSetup?: boolean;
+  pending?: boolean;
+  team?: boolean;
+  tasks?: boolean;
+}
+
+function search(text: string, context: MenuContext): readonly CommandInfo[] {
+  const term = text.slice(1).toLowerCase();
+  if (!term) {
+    const suggested = [
+      ...(context.pending ? ["/approvals"] : []),
+      ...(context.needsSetup ? ["/connect", "/doctor"] : []),
+      ...(context.tasks ? ["/tasks"] : []),
+      ...(context.team ? ["/team", "/plan"] : ["/dev"]),
+      "/model", "/resume", "/help",
+    ];
+    const rank = (c: CommandInfo) => {
+      const index = suggested.indexOf(c.name);
+      return index < 0 ? suggested.length : index;
+    };
+    return [...COMMANDS].sort((a, b) => rank(a) - rank(b));
+  }
+  const matches = COMMANDS.filter((c) => c.name.startsWith("/" + term));
+  if (matches.length) {
+    const exact = "/" + term;
+    return matches.sort((a, b) => Number(b.name === exact) - Number(a.name === exact));
+  }
+  if (term === "exit") return []; // Existing alias for /quit.
+  if (term.length < 2) return [];
+  const aliases = COMMANDS.filter((c) => c.aliases?.some((word) => word.startsWith(term)));
+  return aliases.length ? aliases : COMMANDS.filter((c) => c.description.toLowerCase().includes(term));
+}
 
 /** Filtered command list shown while the first word of the prompt is a slash command. */
 export class CommandMenu {
@@ -52,7 +104,7 @@ export class CommandMenu {
     return this.matches[this.index];
   }
 
-  update(text: string, enabled = true): void {
+  update(text: string, enabled = true, context: MenuContext = {}): void {
     if (text !== this.query) {
       this.query = text;
       this.index = 0;
@@ -60,7 +112,7 @@ export class CommandMenu {
     }
     this.matches =
       enabled && !this.dismissed && /^\/\S*$/.test(text)
-        ? COMMANDS.filter((c) => c.name.startsWith(text.toLowerCase()))
+        ? search(text, context)
         : [];
   }
 
@@ -77,9 +129,8 @@ export class CommandMenu {
     const first = Math.max(0, Math.min(this.index - maxRows + 1, this.matches.length - maxRows));
     return this.matches.slice(first, first + maxRows).map((c, i) => {
       const active = first + i === this.index;
-      const usage = `${c.name}${c.args ? ` ${c.args}` : ""}`;
-      const name = active ? style.bold(style.accent(usage)) : usage;
-      return truncateVisible(`${active ? style.accent("›") : " "} ${padVisibleEnd(name, 32)} ${style.muted(c.description)}`, width);
+      const name = active ? style.bold(style.accent(c.name)) : c.name;
+      return truncateVisible(`${active ? style.accent("›") : " "} ${padVisibleEnd(name, 12)} ${style.muted(c.description)}`, width);
     });
   }
 }

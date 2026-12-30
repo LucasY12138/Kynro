@@ -8,6 +8,7 @@ import {
   nextStep, Picker, pickReviewer, reviewCommands, teamPicker, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
   type GuideAction, type InputEvent,
 } from "./index.js";
+import { agentStatus, welcomeLines } from "./tui/navigation.js";
 import type { TaskNode, TeamMember } from "@kynro/protocol";
 
 test("KeyParser reassembles split escapes, UTF-8 and pastes", () => {
@@ -278,4 +279,46 @@ test("teams have a planner, implementer and reviewer, and reviewers review first
     ({ instanceId, provider: instanceId.split("#")[0], role, status: "ready" }) as TeamMember;
   const team = [member("agy#1", "planner"), member("codex#1", "implementer"), member("codex#2", "reviewer")];
   assert.equal(pickReviewer({ id: "a", ownerInstanceId: "codex#1" } as TaskNode, team)?.instanceId, "codex#2");
+});
+
+test("command palette ranks actions by context and keeps arguments out of narrow menus", () => {
+  const menu = new CommandMenu();
+  for (const [context, name] of [
+    [{}, "/dev"],
+    [{ needsSetup: true }, "/connect"],
+    [{ needsSetup: true, pending: true }, "/approvals"],
+    [{ team: true, tasks: true }, "/tasks"],
+  ] as const) {
+    menu.update("/", true, context);
+    assert.equal(menu.selected?.name, name);
+    const lines = menu.render(48, 8);
+    assert.ok(lines.every((line) => visibleWidth(line) <= 48));
+    assert.doesNotMatch(stripAnsi(lines.join("\n")), /\[provider|<id>|…/);
+  }
+  for (const [text, name] of Object.entries({
+    "/history": "/resume", "/login": "/connect", "/quota": "/usage",
+    "/apply": "/review", "/approve": "/approve", "/approvals": "/approvals",
+  })) {
+    menu.update(text);
+    assert.equal(menu.selected?.name, name);
+  }
+  for (const text of ["/modle", "/exit", "/review abc"]) {
+    menu.update(text);
+    assert.equal(menu.isOpen, false);
+  }
+});
+
+test("onboarding distinguishes installation, login, probe failure and project policy", () => {
+  const snap = { masterProvider: "codex", allowedProviders: ["codex"] } as Parameters<typeof agentStatus>[1];
+  const probe = { provider: "codex", available: false, binaryFound: true, loginStatus: "unknown" } as Parameters<typeof agentStatus>[0];
+  assert.equal(agentStatus(probe, snap), "check failed");
+  assert.equal(agentStatus({ ...probe, binaryFound: false }, snap), "not installed");
+  assert.equal(agentStatus({ ...probe, loginStatus: "unauthenticated" }, snap), "not signed in");
+  assert.equal(agentStatus({ ...probe, available: true, provider: "agy" }, snap), "blocked by project");
+  for (const [width, height] of [[38, 2], [48, 8], [78, 16], [118, 32]] as const) {
+    const lines = welcomeLines(snap, [probe], false, width, height);
+    assert.ok(lines.length <= height && lines.every((l) => visibleWidth(l) <= width));
+    assert.match(stripAnsi(lines.join("\n")), /Press Enter/);
+    assert.match(stripAnsi(welcomeLines(snap, null, true, width, height).join("\n")), /doctor/);
+  }
 });

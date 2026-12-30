@@ -32,6 +32,7 @@ async function main(): Promise<void> {
   let projectRoot = process.cwd();
   let sessionId: string | undefined;
   let provider: ProviderId | undefined;
+  let monitors = false;
   let noAltScreen = false;
   const positional: string[] = [];
 
@@ -43,6 +44,8 @@ async function main(): Promise<void> {
       sessionId = args[++i]!;
     } else if (arg === "--provider" && args[i + 1]) {
       provider = args[++i]! as ProviderId;
+    } else if (arg === "--monitors") {
+      monitors = true;
     } else if (arg === "--no-alt-screen") {
       noAltScreen = true;
     } else {
@@ -50,7 +53,7 @@ async function main(): Promise<void> {
     }
   }
 
-  const cli = new KynroCli({ projectRoot, detachedWorker: true, noAltScreen });
+  const cli = new KynroCli({ projectRoot, detachedWorker: true, noAltScreen, autoLaunchTerminals: monitors });
   const sub = positional[0];
 
   if (!sub) {

@@ -330,17 +330,21 @@ export class LiveView {
   }
 
   /** Team dashboard; empty when no team member has worked yet. */
-  teamLines(columns: number, frameIdx = this.frameIdx): string[] {
+  teamLines(columns: number, frameIdx = this.frameIdx, maxRows = Infinity): string[] {
+    if (maxRows < 1) return [];
     const lines: string[] = [];
     const frame = SPINNER_FRAMES[frameIdx % SPINNER_FRAMES.length]!;
     const maxW = Math.min(columns, 116);
 
     if (this.agents.size > 0 && (this.isActive || [...this.agents.values()].some((a) => a.status === "done" || a.status === "failed"))) {
       const agentLines: string[] = [];
-      const roleWidth = columnWidth([...this.agents.values()].map((a) => a.role)) + 2;
+      const members = [...this.agents.values()];
+      const roleWidth = Math.min(16, columnWidth(members.map((a) => a.role)) + 2);
+      const compact = columns < 72 || members.length + 2 > maxRows;
+      if (compact) members.sort((a, b) => Number(b.status === "working") - Number(a.status === "working"));
       let workingCount = 0;
       let doneCount = 0;
-      for (const a of this.agents.values()) {
+      for (const a of members) {
         if (a.status === "working") workingCount++;
         if (a.status === "done") doneCount++;
         const icon =
@@ -367,13 +371,19 @@ export class LiveView {
         } else {
           statusText = style.subtle("ready");
         }
-        agentLines.push(`${icon} ${name} ${role} ${statusText}`);
+        const label = compact ? padVisibleEnd(truncateVisible(a.role, roleWidth), roleWidth) : `${name} ${role}`;
+        agentLines.push(`${icon} ${label} ${statusText}`);
       }
       const rightSummary = style.muted(
         `${workingCount} working · ${doneCount}/${this.agents.size} done`,
       );
+      const phases = [...new Set(members.filter((a) => a.status === "working").map((a) => a.phase).filter(Boolean))];
+      const title = style.brand(style.bold(["Dev Team", ...phases].join(" · ")));
+      if (compact) {
+        return [`${title}  ${rightSummary}`, ...agentLines.slice(0, maxRows - 1)].map((l) => truncateVisible(l, maxW));
+      }
       lines.push(
-        ...drawBox(style.brand(style.bold("Dev Team")), agentLines, {
+        ...drawBox(title, agentLines, {
           columns: maxW,
           rightTitle: rightSummary,
         }).split("\n"),

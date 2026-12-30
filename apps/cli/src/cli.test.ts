@@ -140,9 +140,14 @@ test("greets with Hello", () => assert.equal(greet("Kynro"), "Hello, Kynro!"));
   const listOut = await cli2.executeInput("/resume");
   assert.ok(listOut.output.includes(initialSnap.sessionId));
 
+  assert.equal(cli2.savedSessions()[0]?.title, "Fix greet.mjs so greet.test.mjs passes");
   const resumed = await cli2.executeInput(`/resume ${initialSnap.sessionId}`);
   assert.ok(resumed.output.includes(`[OK] Resumed session ${initialSnap.sessionId}`));
   assert.ok(resumed.output.includes("epoch 3"));
+  assert.deepEqual(cli2.savedSessions(), []);
+  await assert.rejects(cli2.executeInput("/resume missing"), /Unknown session/);
+  assert.equal((await cli2.refreshSnapshot())?.sessionId, initialSnap.sessionId);
+  assert.equal((await cli2.executeInput("/approvals")).output, "No pending approvals.");
 
   // 8. Phase 2-4 CLI commands: /dev, /agents, /plan, /tasks, /chat, /broadcast, /discuss, /background
   const devOut = await cli2.executeInput("/dev codex:backend agy:frontend");
@@ -300,6 +305,10 @@ test("TUI styled rendering, CJK width alignment, LiveView thinking/team progress
   assert.ok(workingFrame.includes("Dev Team"));
   assert.ok(workingFrame.includes("working"));
   assert.ok(workingFrame.includes("1 working"));
+  const compact = live.teamLines(48, 1, 2);
+  assert.equal(compact.length, 2);
+  assert.ok(compact.every((line) => visibleWidth(line) <= 48));
+  assert.match(stripAnsi(compact.join("\n")), /planning.*1 working.*\n.*planner.*Build DAG/);
 
   live.handleEvent({
     protocolVersion: "1.0",

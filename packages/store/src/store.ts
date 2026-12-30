@@ -978,6 +978,23 @@ export class SessionStore {
     return this.mapTurnRow(row);
   }
 
+  /** First saved request, even when the session exceeds the transcript window. */
+  firstPrompt(sessionId: string): string | null {
+    if (this.readOnlyRecovery) return null;
+    // Team requests are persisted as agent events rather than solo turns.
+    const row = this.db.prepare(`
+      SELECT prompt_summary AS title, started_at AS at FROM turns
+        WHERE session_id = ? AND trim(prompt_summary) <> ''
+      UNION ALL
+      SELECT json_extract(payload_json, '$.detail'), timestamp FROM events
+        WHERE session_id = ? AND type = 'agent.started'
+          AND json_extract(payload_json, '$.phase') IN ('coordinating', 'planning')
+          AND trim(json_extract(payload_json, '$.detail')) <> ''
+      ORDER BY at LIMIT 1
+    `).get(sessionId, sessionId);
+    return row ? redactText(String(row.title), 200) : null;
+  }
+
   listTurns(sessionId: string, limit = 20): TurnRecord[] {
     if (this.readOnlyRecovery) return [];
     const rows = this.db

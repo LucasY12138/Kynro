@@ -211,13 +211,15 @@ kynro --provider agy
 
 畫面下方是輸入框，輸入框下面會顯示已連接的 AI 和剩餘額度，`*` 代表目前的 Master。
 
+如果目前的 AI 無法使用，按 `Enter` 選擇另一個 AI 或查看設定步驟。在另一個終端機登入後選 **Check again**。切換完成後，草稿仍在輸入框內，按 `Enter` 才會送出。
+
 ### 5.3 常用按鍵
 
 | 按鍵 | 作用 |
 | --- | --- |
 | `Enter` | 送出 |
 | `Ctrl+J` | 換行 |
-| `/` | 打開指令選單；`↑` `↓` 選擇，`Tab` 補全 |
+| `/` | 按名稱或用途搜尋指令，`↑` `↓` 選擇，`Enter` 確認，`Tab` 補全 |
 | `Esc` | 中斷正在執行的工作 |
 | `y` / `n` | 批准 / 拒絕 AI 的請求 |
 | 滑鼠滾輪、`PgUp` / `PgDn` | 捲動對話 |
@@ -318,12 +320,12 @@ git commit  你檢查並存檔
 選擇團隊組合：
 
 ```text
-Who should be on the team?
-❯ 1. Planner + implementer + reviewer              codex plans and implements, agy reviews
-  2. Planner + designer + implementer + reviewer   For anything with a user interface
-  3. Planner + 2 implementers + reviewer           More in parallel; uses more quota
-  4. Two members, no fixed roles                   Both implement, and review each other
-  5. Custom team                                   Choose every role yourself, including your own roles
+What are you working on?
+❯ 1. General development   Recommended · 3 agents
+  2. UI & frontend         4 agents including a designer
+  3. Parallel development  4 agents · higher usage
+  4. Small changes         2 agents review each other
+  5. Custom team           Choose each role yourself
 ```
 
 新手選第 1 項。每個角色都有自己的工作模式：
@@ -339,12 +341,14 @@ Who should be on the team?
 
 接着選擇模型：
 
-- **Default models**：使用各 AI 的預設模型。新手直接按 `Enter`。
+- **Start team**：使用各 AI 的預設模型。新手直接按 `Enter`。
 - **Choose for each member**：逐個角色選 AI 和模型。例如 `planner` 用最強的模型，`implementer` 用較快、較省額度的模型，`reviewer` 用另一家的模型。
+
+自訂模型後，在 **Review your team** 核對角色和模型，再選 **Start team**。
 
 之後想更改，輸入 `/team`，選擇成員，再選 **Model** 或 **Role**。`/model` 改變 Master 的模型，不影響團隊成員。
 
-在 macOS 或 tmux，Kynro 會為每個成員打開監看視窗，系統詢問權限時可以允許。
+預設在主終端機查看進度。在 macOS 或 tmux 上，使用 `kynro --monitors` 啟動便可為每位成員開啟獨立監看視窗。
 
 #### 步驟 2：告訴 Master 你的要求
 
@@ -422,7 +426,7 @@ git commit -m "Add calculator"
 /review add agy#1
 ```
 
-格式是 `/dev <AI>:<角色>`，指定模型就寫成 `/dev <AI>/<模型>:<角色>`，主要角色是 `planner`、`designer`、`implementer`、`reviewer`。另外 `frontend`、`backend`、`qa` 是專門的執行者，`lead`、`general` 可以執行和審查。團隊沒有 `planner` 時由 Master 規劃。審查者不能是作者。不想打開監看視窗，就在 `/dev` 後加 `--no-terminal`。使用 `--no-alt-screen` 時沒有選單，Kynro 會改為顯示 `Next:` 和下一個指令。
+格式是 `/dev <AI>:<角色>`，指定模型就寫成 `/dev <AI>/<模型>:<角色>`，主要角色是 `planner`、`designer`、`implementer`、`reviewer`。另外 `frontend`、`backend`、`qa` 是專門的執行者，`lead`、`general` 可以執行和審查。團隊沒有 `planner` 時由 Master 規劃。審查者不能是作者。如果啟動時加了 `--monitors`，想略過這次的監看視窗，就在 `/dev` 後加 `--no-terminal`。使用 `--no-alt-screen` 時沒有選單，Kynro 會改為顯示 `Next:` 和下一個指令。
 
 #### 進階：建立自己的角色
 
@@ -572,7 +576,7 @@ kynro run "用三句話解釋這個專案的用途"
 
 - 明白而且同意：按 `y`。
 - 不明白或不同意：按 `n`，再問 AI「為什麼需要執行這個指令？」
-- 想稍後決定：按 `Esc`，之後用 `/approve <ID>` 或 `/deny <ID> <原因>`。
+- 想稍後決定：按 `Esc`，之後用 `/approvals` 選擇要處理的請求，查看完整指令再決定。
 
 每次批准只能用一次，15 分鐘後失效。
 
@@ -621,7 +625,7 @@ kynro sessions
 kynro --session sess_xxxxxxxx
 ```
 
-單獨執行 `kynro` 會開新 session。
+單獨執行 `kynro` 會開新 session。在全螢幕內輸入 `/resume`，可按首次需求或 AI 名稱搜尋舊對話，按 `Enter` 恢復。
 
 預設情況下，離開會暫停工作。想關閉視窗後繼續執行，要先輸入：
 
@@ -704,6 +708,7 @@ kynro --session sess_xxxxxxxx
 | `/run <任務> [檔案...]` | 執行或重試一個任務 |
 | `/review <任務> <成員>` | 審查，通過後寫入專案 |
 | `/chat`、`/broadcast`、`/discuss` | 私訊、廣播、討論 |
+| `/approvals` | 查看待批准的請求 |
 | `/approve <ID>`、`/deny <ID> [原因]` | 批准、拒絕 |
 | `/settings` | 查看或更改設定 |
 | `/background <分鐘> --confirm` | 背景執行 |

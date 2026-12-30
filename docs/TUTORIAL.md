@@ -211,13 +211,15 @@ kynro --provider agy
 
 You type in the box at the bottom. Below it are your connected AIs and their remaining limits; `*` marks the current Master.
 
+If the selected AI is unavailable, press `Enter` to pick another agent or view setup instructions. Sign in from another terminal, then choose **Check again**. Your draft stays in the input box until you press `Enter` to send it.
+
 ### 5.3 Useful keys
 
 | Key | Action |
 | --- | --- |
 | `Enter` | Send |
 | `Ctrl+J` | New line |
-| `/` | Open the command menu; `↑` `↓` choose, `Tab` completes |
+| `/` | Search by name or purpose. Use `↑` `↓` to choose, `Enter` to select and `Tab` to complete |
 | `Esc` | Interrupt running work |
 | `y` / `n` | Allow / deny a request from the AI |
 | Mouse wheel, `PgUp` / `PgDn` | Scroll |
@@ -318,12 +320,12 @@ You type `/dev` once. After that, Kynro shows a menu for every step. Choose with
 Choose a team:
 
 ```text
-Who should be on the team?
-❯ 1. Planner + implementer + reviewer              codex plans and implements, agy reviews
-  2. Planner + designer + implementer + reviewer   For anything with a user interface
-  3. Planner + 2 implementers + reviewer           More in parallel; uses more quota
-  4. Two members, no fixed roles                   Both implement, and review each other
-  5. Custom team                                   Choose every role yourself, including your own roles
+What are you working on?
+❯ 1. General development   Recommended · 3 agents
+  2. UI & frontend         4 agents including a designer
+  3. Parallel development  4 agents · higher usage
+  4. Small changes         2 agents review each other
+  5. Custom team           Choose each role yourself
 ```
 
 Beginners should pick option 1. Each role works in its own mode:
@@ -339,12 +341,14 @@ One plan is enough: separate members of the same AI take the roles.
 
 Next, choose the models:
 
-- **Default models** uses whatever each AI is set to use. Beginners can just press `Enter`.
+- **Start team** uses whatever each AI is set to use. Beginners can just press `Enter`.
 - **Choose for each member** asks for the AI and model behind each role. For example, give the `planner` the strongest model, the `implementer` a faster one that uses less of your limits, and the `reviewer` a model from another provider.
+
+After customizing the models, check the assignments in **Review your team** and select **Start team**.
 
 To change this later, type `/team`, pick a member, then **Model** or **Role**. `/model` changes the Master's model, not the members'.
 
-On macOS or in tmux, Kynro opens a monitor window for each member. You can allow this if the system asks.
+Progress appears in the main terminal. On macOS or in tmux, start with `kynro --monitors` to open a separate monitor for each member.
 
 #### Step 2: tell the Master what you need
 
@@ -422,7 +426,7 @@ The menus run these commands, and you can type them yourself:
 /review add agy#1
 ```
 
-The format is `/dev <AI>:<role>`, or `/dev <AI>/<model>:<role>` to name a model. The main roles are `planner`, `designer`, `implementer` and `reviewer`. `frontend`, `backend` and `qa` are specialized implementers; `lead` and `general` can implement and review. Without a `planner` the Master plans. A reviewer cannot be the author. Add `--no-terminal` after `/dev` to skip the monitor windows. With `--no-alt-screen` there are no menus; Kynro prints `Next:` and the next command instead.
+The format is `/dev <AI>:<role>`, or `/dev <AI>/<model>:<role>` to name a model. The main roles are `planner`, `designer`, `implementer` and `reviewer`. `frontend`, `backend` and `qa` are specialized implementers; `lead` and `general` can implement and review. Without a `planner` the Master plans. A reviewer cannot be the author. If you started with `--monitors`, add `--no-terminal` after `/dev` to skip the windows for this team. With `--no-alt-screen` there are no menus; Kynro prints `Next:` and the next command instead.
 
 #### Advanced: create your own roles
 
@@ -572,7 +576,7 @@ When an approval card appears, read **Action** (what will run) and **Directory**
 
 - You understand and agree: press `y`.
 - You don't understand or don't agree: press `n`, then ask the AI "Why do you need to run this command?"
-- You want to decide later: press `Esc`, then use `/approve <ID>` or `/deny <ID> <reason>`.
+- You want to decide later: press `Esc`, then use `/approvals` to inspect the request and decide.
 
 Each approval works once and expires after 15 minutes.
 
@@ -621,7 +625,7 @@ kynro sessions
 kynro --session sess_xxxxxxxx
 ```
 
-Running `kynro` alone starts a new session.
+Running `kynro` alone starts a new session. Type `/resume` in full screen to search previous sessions by request or agent. Press `Enter` to resume.
 
 By default, leaving pauses the work. To keep it running after you close the window, first enter:
 
@@ -704,6 +708,7 @@ See [Troubleshooting](troubleshooting.md) for more.
 | `/run <task> [files...]` | Run or retry one task |
 | `/review <task> <member>` | Review, and write to the project if approved |
 | `/chat`, `/broadcast`, `/discuss` | Message one, message all, discuss |
+| `/approvals` | Review pending actions |
 | `/approve <ID>`, `/deny <ID> [reason]` | Allow, deny |
 | `/settings` | Show or change settings |
 | `/background <minutes> --confirm` | Run in the background |

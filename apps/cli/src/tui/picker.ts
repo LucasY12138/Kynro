@@ -1,5 +1,5 @@
 import type { InputEvent } from "./keys.js";
-import { graphemes, oneLine, style, truncateVisible, visibleWidth } from "./theme.js";
+import { graphemes, oneLine, sanitizeTerminalText, style, truncateVisible, visibleWidth, wrapVisible } from "./theme.js";
 
 export interface PickerOption<T> {
   label: string;
@@ -11,11 +11,13 @@ export interface PickerOption<T> {
 
 export interface PickerSpec<T> {
   title: string;
-  /** One line under the title. */
+  /** Supporting text, wrapped below the title when space permits. */
   note?: string;
   options: ReadonlyArray<PickerOption<T>>;
   /** Index to start on. */
   initial?: number;
+  /** Reserve a second line for each description, even in a wide terminal. */
+  stacked?: boolean;
   /** Typing narrows the list instead of leaving the picker. */
   filter?: boolean;
   /** What Esc does, for the key hint. */
@@ -56,7 +58,7 @@ export class Picker<T> {
     if (event.type === "wheel") return { type: "none" };
     if (event.type === "text" || event.type === "paste") {
       if (this.spec.filter) {
-        this.query += oneLine(event.text);
+        this.query += sanitizeTerminalText(event.text).replace(/\s+/g, " ");
         this.index = 0;
         return { type: "none" };
       }
@@ -87,34 +89,43 @@ export class Picker<T> {
     return option.disabled ? { type: "blocked", reason: option.disabled } : { type: "picked", value: option.value };
   }
 
+  hints(width: number): string {
+    const esc = this.query ? "clear filter" : this.spec.escLabel ?? "later";
+    const count = this.shown.length;
+    const more = count ? ` · ${this.index + 1}/${count}` : "";
+    const keys = `↑↓ select · enter confirm · esc ${esc}`;
+    return visibleWidth(keys + more) <= width ? keys + more : `↑↓ move · enter OK · esc ${esc}`;
+  }
+
   render(width: number, maxRows: number): string[] {
-    const { title, note, filter, escLabel } = this.spec;
+    const { title, note, filter } = this.spec;
     const options = this.shown;
     const inner = Math.max(4, width - 4);
     const head = [style.bold(title)];
     if (filter) head.push(this.query ? `${style.muted("Filter:")} ${this.query}` : style.muted("Type to filter"));
-    if (note) head.push(style.muted(note));
-    // Borders and the key hint take three rows; the options matter more than the note.
-    while (head.length > 1 && maxRows - 3 - head.length < Math.min(3, options.length)) head.pop();
-    const room = Math.max(1, maxRows - 3 - head.length);
-
+    const stacked = this.spec.stacked || (width < 66 && options.some((o) => o.description || o.disabled));
+    const stride = stacked && maxRows - 2 - head.length >= 2 ? 2 : 1;
+    const notes = note ? wrapVisible(oneLine(note), inner) : [];
+    const available = Math.max(0, maxRows - 2 - head.length - stride);
+    if (notes.length <= available) head.push(...notes.map(style.muted));
+    const room = Math.max(1, Math.floor((maxRows - 2 - head.length) / stride));
     const first = Math.max(0, Math.min(this.index - room + 1, options.length - room));
     const labelWidth = Math.min(Math.max(0, ...options.map((o) => visibleWidth(o.label))), Math.floor(inner * 0.6));
-    const rows = options.slice(first, first + room).map((o, i) => {
+    const rows = options.slice(first, first + room).flatMap((o, i) => {
       const active = first + i === this.index;
       const number = filter ? "" : `${first + i + 1}. `;
-      const label = truncateVisible(o.label, labelWidth);
       const tone = o.disabled ? style.muted : active ? (s: string) => style.bold(style.accent(s)) : style.text;
       const detail = oneLine(o.disabled ?? o.description ?? "");
+      const label = truncateVisible(oneLine(o.label), stride === 2 || !detail ? inner - 2 - number.length : labelWidth);
+      const name = `${active ? style.accent("❯") : " "} ${tone(number + label)}`;
+      if (stride === 2) return [name, `  ${style.muted(detail)}`];
       const gap = " ".repeat(Math.max(0, labelWidth - visibleWidth(label)) + 2);
-      return `${active ? style.accent("❯") : " "} ${tone(number + label)}${detail ? gap + style.muted(detail) : ""}`;
+      return [name + (detail ? gap + style.muted(detail) : "")];
     });
     if (rows.length === 0) rows.push(style.muted("  No match"));
-    const more = options.length > room ? ` · ${this.index + 1}/${options.length}` : "";
-    const keys = style.muted(`↑↓ select · enter confirm · esc ${this.query ? "clear filter" : (escLabel ?? "later")}${more}`);
 
     const line = "─".repeat(Math.max(0, width - 2));
-    const body = [...head, ...rows, keys].map((text) => {
+    const body = [...head, ...rows].map((text) => {
       const shown = truncateVisible(text, inner);
       return `${style.accent("│")} ${shown}${" ".repeat(Math.max(0, inner - visibleWidth(shown)))} ${style.accent("│")}`;
     });

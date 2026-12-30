@@ -133,6 +133,8 @@ export function parseCliInput(rawInput: string): ParsedCliCommand {
       return rest[0] ? { kind: "stop", target: rest.join(" ") } : { kind: "stop" };
     case "/settings":
       return { kind: "settings", args: rest };
+    case "/approvals":
+      return { kind: "approvals" };
     case "/approve":
       return rest[0] ? { kind: "approve", approvalId: rest[0] } : { kind: "approve" };
     case "/deny":

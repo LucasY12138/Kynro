@@ -431,6 +431,7 @@ export type ParsedCliCommand =
   | { kind: "resume"; sessionId?: string }
   | { kind: "stop"; target?: string }
   | { kind: "settings"; args: string[] }
+  | { kind: "approvals" }
   | { kind: "approve"; approvalId?: string }
   | { kind: "deny"; approvalId?: string; reason?: string }
   | { kind: "quit" }

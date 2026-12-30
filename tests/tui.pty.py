@@ -1,5 +1,5 @@
 """Drives the full-screen CLI in a real pseudo-terminal. Usage: tui.pty.py <node> <scenario>"""
-import fcntl, os, pathlib, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, time
+import atexit, fcntl, os, pathlib, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, time
 
 node, scenario = sys.argv[1:3]
 fixture = pathlib.Path(__file__).with_name("tui-fixture.mjs")
@@ -13,8 +13,10 @@ class Session:
         self.slave, self.before = slave, termios.tcgetattr(slave)
         env = {**os.environ, "TERM": "xterm-256color"}
         for key in ("ZELLIJ", "KYNRO_ALT_SCREEN", "KYNRO_MOUSE", "NO_COLOR"): env.pop(key, None)
+        if scenario == "palette": env["NO_COLOR"] = "1"
         self.proc = subprocess.Popen([node, fixture, root, *args], stdin=slave, stdout=slave, stderr=slave,
                                      env=env, start_new_session=True)
+        atexit.register(self.proc.terminate)
     def pump(self, seconds):
         if select.select([self.master], [], [], seconds)[0]:
             self.out += os.read(self.master, 65536)
@@ -24,6 +26,15 @@ class Session:
             assert time.monotonic() < end, f"missing {needle!r} in ...{self.out[-1500:]!r}"
             self.pump(.05)
         return len(self.out)
+    def choose(self, keys, needle):
+        # Drain the PTY during the menu guard. Sleeping with a partially read frame can
+        # block the CLI's next write and send a key before its menu has opened.
+        deadline = time.monotonic() + .75
+        while time.monotonic() < deadline:
+            self.pump(.025)
+        mark = self.send(keys)
+        self.expect(needle, mark)
+        return mark
     def send(self, data):
         mark = len(self.out)
         os.write(self.master, data)
@@ -49,6 +60,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
         mark = s.send(b"\x03"); s.expect(b"CANCELLED", mark)
         s.send(b"/quit\r"); assert s.finish() == 0
         assert ENTER not in s.out
+    elif scenario == "setup":
+        s = Session(root, "--missing-master")
+        s.expect(b"Press Enter to connect")
+        s.expect(b"not installed")
+        mark = s.send(b"keep my draft\r"); s.expect(b"Connect an AI agent", mark)
+        mark = s.send(b"2"); s.expect(b"Install the official codex", mark)
+        mark = s.send(b"\x1b"); s.expect(b"Connect an AI agent", mark)
+        mark = s.send(b"\r"); s.expect(b"Which agy model?", mark)
+        mark = s.send(b"\r"); s.expect(b"Switched Master to agy", mark)
+        s.expect(b"keep my draft", mark)
+        assert b"Understood" not in s.out
+        mark = s.send(b"\r"); s.expect(b"Understood", mark)
+        s.send(b"/quit\r"); assert s.finish() == 0
+        s.assert_restored()
     else:
         s = Session(root)
         s.expect(b"Describe a task")
@@ -65,16 +90,49 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             mark = s.send(b"\x1b"); s.expect(b"CANCELLED", mark)
             # Resizing repaints the whole screen at the new size.
             fcntl.ioctl(s.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 50, 0, 0))
-            mark = len(s.out); os.kill(s.proc.pid, signal.SIGWINCH); end = s.expect(b"\x1b[?2026l", mark)
+            mark = len(s.out); os.kill(s.proc.pid, signal.SIGWINCH)
+            # A read can end halfway through the preceding frame. Wait for the resize clear.
+            s.expect(b"\x1b[2J", mark)
+            mark = s.out.index(b"\x1b[2J", mark)
+            end = s.expect(b"\x1b[?2026l", mark)
             assert b"\x1b[2J" in s.out[mark:end] and not re.search(rb"\x1b\[(1[7-9]|2\d);1H", s.out[mark:end])
             s.send(b"/quit\r"); assert s.finish() == 0
             assert b"Resume this session: kynro --session sess_" in s.out[s.out.index(LEAVE):]
+        elif scenario == "palette":
+            s.expect(b"Explain how this project works")
+            for width, height in [(120, 40), (80, 24), (50, 16)]:
+                mark = len(s.out)
+                fcntl.ioctl(s.slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+                os.kill(s.proc.pid, signal.SIGWINCH)
+                s.expect(b"\x1b[2J", mark)
+                s.expect(b"Describe a task", mark)
+            mark = s.send(b"/"); s.expect(b"Start a development team", mark)
+            s.expect(b"tab fill", mark)
+            mark = s.send(b"history"); s.expect(b"Continue previous work", mark)
+            mark = s.send(b"\x09"); s.expect(b"/resume [sessionId]", mark)
+            mark = s.send(b"\r"); s.expect(b"No previous sessions", mark)
+            mark = s.send(b"/modle\r"); s.expect(b"Did you mean /model?", mark)
+            mark = s.send(b"/de\r"); s.expect(b"What are you working on?", mark)
+            s.expect(b"Recommended", mark)
+            assert b"enter send" not in s.out[mark:]
+            mark = s.send(b"\x1b"); s.expect(b"Describe a task", mark)
+            assert not re.search(rb"\x1b\[(38|48);[0-9;]+m", s.out)
+            s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "approval":
+            fcntl.ioctl(s.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 50, 0, 0))
+            os.kill(s.proc.pid, signal.SIGWINCH)
             mark = s.send(b"please approve\r"); s.expect(b"Approval required", mark)
+            s.expect(b"y allow once", mark)
             s.send(b"y"); time.sleep(.2); s.pump(.1)
             assert b"Approved" not in s.out, "a key typed before the card could be read must not approve"
+            mark = s.send(b"\x1b"); s.expect(b"Postponed", mark)
+            mark = s.send(b"/approvals\r"); s.expect(b"Pending approvals", mark)
+            mark = s.send(b"\r"); s.expect(b"Approval required", mark)
+            s.send(b"y"); time.sleep(.2); s.pump(.1)
+            assert b"Approved" not in s.out, "reopening must reset the guard"
             time.sleep(.7)
             mark = s.send(b"n"); s.expect(b"Denied", mark)
+            mark = s.send(b"/approvals\r"); s.expect(b"No pending approvals", mark)
             s.send(b"\x03"); s.expect(b"again to exit"); s.send(b"\x03"); assert s.finish() == 0
         elif scenario == "resume":
             mark = s.send(b"remember me\r"); s.expect(b"DONE", mark)
@@ -84,7 +142,11 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             s = Session(root)
             s.expect(b"64% left")
             assert b"remember me" not in s.out, "a new session starts empty"
-            mark = s.send(b"/resume " + session + b"\r")
+            mark = s.send(b"/history\r"); s.expect(b"Continue previous work", mark)
+            s.expect(b"remember me", mark)
+            mark = s.send(b"remember me"); s.expect(b"clear filter", mark)
+            mark = s.send(b"\r")
+            s.expect(b"Resumed " + session, mark)
             s.expect(b"remember me", mark); s.expect(b"excerpts", mark)
             s.send(b"\x04"); assert s.finish() == 0
         elif scenario == "model":
@@ -101,11 +163,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "x")
             s.send(b"/quit\r"); s.finish(); s = Session(root); s.expect(b"64% left")  # reopen as a Git project
             exists = lambda name: pathlib.Path(root, name).exists()
-            def choose(keys, needle, since=0):
-                time.sleep(.7)  # menus ignore keys pressed before they could be read
-                mark = s.send(keys); s.expect(needle, mark)
-                return mark
-            mark = s.send(b"/dev\r"); s.expect(b"Who should be on the team?", mark)
+            choose = s.choose
+            mark = s.send(b"/dev\r"); s.expect(b"What are you working on?", mark)
             choose(b"\r", b"Which models should the team use?")
             choose(b"2", b"Agent and model for the planner (1 of 3)")
             choose(b"small", b"clear filter"); choose(b"\r", b"for the implementer (2 of 3)")
@@ -115,6 +174,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             # A role can also move to another provider.
             choose(b"flash", b"clear filter"); choose(b"\r", b"reviewer (3 of 3)")
             choose(b"codex", b"clear filter")
+            mark = choose(b"\r", b"Review your team")
+            s.expect(b"agy/flash-1", mark)
             mark = choose(b"\r", b"What should the Master have the team do?")
             assert b"/dev codex/small-1:planner agy/flash-1:implementer codex:reviewer" in s.out[mark:]
             mark = s.send(b"/team\r"); s.expect(b"Which member do you want to change?", mark)
@@ -136,7 +197,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             choose(b"1", b"The reviewer asked for changes to b")
             assert exists("a.mjs") and not exists("b.mjs")
             choose(b"1", b"1 task passed tests. Review now?")
-            choose(b"1", b"All 2 tasks verified and applied")
+            mark = choose(b"1", b"All 2 tasks verified and applied")
+            assert b"reviewed and applied" in s.out[mark:] and b"b.mjs" in s.out[mark:]
             assert exists("b.mjs")
             # Typing a request leaves the menu and keeps the text.
             choose(b"hello there", b"hello there")
@@ -144,15 +206,12 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             mark = s.send(b"/solo hello\r"); s.expect(b"DONE", mark)
             s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "roles":
-            def choose(keys, needle, since=0):
-                time.sleep(.7)  # menus ignore keys pressed before they could be read
-                mark = s.send(keys); s.expect(needle, mark)
-                return mark
+            choose = s.choose
             # A role made here can be given to a member of a team built role by role.
             mark = s.send(b"/role\r"); s.expect(b"Your roles", mark)
             choose(b"\r", b"How should the new role work?"); choose(b"\r", b"Name the role")
             choose(b"writer: Write clear documentation\r", b"Saved role writer (implement)")
-            mark = s.send(b"/dev\r"); s.expect(b"Who should be on the team?", mark)
+            mark = s.send(b"/dev\r"); s.expect(b"What are you working on?", mark)
             choose(b"5", b"Which role should the first member have?")
             choose(b"2", b"Add another member?"); choose(b"\x1b[A", b"Write clear documentation")
             choose(b"\r", b"So far: designer + writer"); choose(b"\r", b"Which models should the team use?")

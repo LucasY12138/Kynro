@@ -177,3 +177,17 @@ test("same task names in two sessions keep independent dependencies and evidence
   assert.deepEqual(store.listTasks(second).find(task => task.id === "ui")?.dependsOn, ["api"]);
   assert.throws(() => store.updateTask("api", { status: "failed" }), /ambiguous/);
 });
+
+test("session picker titles use the first redacted team request and skip unrelated events", (t) => {
+  const dir = tempDir(t);
+  const store = new SessionStore({ dbPath: join(dir, "titles.db") });
+  t.after(() => store.close());
+  const { sessionId } = store.createSession({ projectRoot: dir, masterProvider: "codex" });
+  store.appendEvent(sessionId, "agent.started", "codex#1", { phase: "reviewing", detail: "review" });
+  assert.equal(store.firstPrompt(sessionId), null);
+  store.appendEvent(sessionId, "agent.started", "master", { phase: "coordinating", detail: "設計登入頁 token=supersecretvalue" });
+  store.appendEvent(sessionId, "agent.started", "codex#1", { phase: "planning", detail: "plan" });
+  const title = store.firstPrompt(sessionId)!;
+  assert.match(title, /^設計登入頁/);
+  assert.doesNotMatch(title, /supersecretvalue/);
+});

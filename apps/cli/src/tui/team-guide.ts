@@ -1,6 +1,7 @@
 import { AGENT_ROLES, implementers, memberMode, parseRole, ROLE_MODES } from "@kynro/protocol";
 import type { ModelInfo, RoleInfo, SessionSnapshot, TaskNode, TeamMember } from "@kynro/protocol";
 import type { ProbeResult } from "@kynro/adapters";
+import { agentStatus } from "./navigation.js";
 import type { PickerOption, PickerSpec } from "./picker.js";
 
 /** What choosing an option does. The full-screen app carries these out. */
@@ -20,6 +21,9 @@ export type GuideAction =
   /** Change the model of a member already on the team. */
   | { type: "changeModel"; member: TeamMember }
   | { type: "provider"; provider: string }
+  | { type: "setup"; probe: ProbeResult }
+  | { type: "recheck" }
+  | { type: "inspect"; id: string }
   | { type: "close" };
 
 export interface MemberSpec {
@@ -80,7 +84,7 @@ export function goalAsk(goal = ""): Extract<GuideAction, { type: "ask" }> {
   return {
     type: "ask",
     title: goal ? "Edit the goal" : "What should the Master have the team do?",
-    placeholder: "Name the files, functions and tests you expect; the Master hands it to the team",
+    placeholder: "Describe the goal and how to test it",
     ...(goal ? { initial: goal } : {}),
     commands: (text) => [text],
   };
@@ -116,7 +120,8 @@ function memberPicker(
 
 export function reviewerPicker(task: TaskNode, team: readonly TeamMember[]): GuidePicker {
   const author = task.evidence?.reportedBy ?? task.ownerInstanceId;
-  return memberPicker(task, team.filter((m) => m.instanceId !== author), `Who should review ${task.id}?`, "/review");
+  const picker = memberPicker(task, team.filter((m) => m.instanceId !== author), `Who should review ${task.id}?`, "/review");
+  return { ...picker, note: "Approved changes will be applied to your files." };
 }
 
 export function assigneePicker(task: TaskNode, team: readonly TeamMember[]): GuidePicker {
@@ -226,7 +231,7 @@ export function nextStep(
       command: reviews[0] ?? "/dev",
       picker: {
         title: `${plural(reported.length, "task")} passed tests. Review now?`,
-        note: "Your project is unchanged so far. Approved changes are written to your files.",
+        note: "Review applies approved changes to your files. Nothing is committed.",
         options: reviews.length > 0
           ? [
               {
@@ -260,7 +265,7 @@ export function nextStep(
       command: canRework ? `/run ${task.id}` : "/plan --auto <goal>",
       picker: {
         title: `The reviewer asked for changes to ${task.id}`,
-        note: canRework ? "Nothing was applied." : "Nothing was applied, and its reviews are used up. Plan it again.",
+        note: canRework ? "This task was not applied." : "This task ran out of reviews. Plan it again.",
         options: [
           ...(canRework
             ? [
@@ -287,7 +292,7 @@ export function nextStep(
       command: `/run ${failed[0]!.id}`,
       picker: {
         title: `${plural(failed.length, "task")} did not finish: ${failed.map((t) => t.id).join(", ")}`,
-        note: "The reason is in the output above. Nothing was applied.",
+        note: "Check the error above. Failed tasks were not applied.",
         options: [
           {
             label: "Try again",
@@ -359,7 +364,7 @@ export function nextStep(
         title: verified.size > 0
           ? `${verified.size} of ${tasks.length} tasks done. Continue?`
           : `The plan has ${plural(tasks.length, "task")}. Run it?`,
-        note: "Agents work in separate copies. Your files change only after a review.",
+        note: "Work runs in isolated copies. Review before applying to your files.",
         options: [
           run,
           view,
@@ -416,8 +421,8 @@ export function planFailedPicker(goal: string): GuidePicker {
 
 /** Why a provider cannot join a team, or null when it can. */
 function teamBlocker(p: ProbeResult, snap: SessionSnapshot): string | null {
-  if (!p.available) return p.binaryFound ? "not signed in" : "not installed";
-  if (!snap.allowedProviders.includes(p.provider)) return "not allowed in this project";
+  const status = agentStatus(p, snap);
+  if (status !== "ready") return status;
   return p.capabilities.tier === "experimental" ? "experimental; cannot join teams yet" : null;
 }
 
@@ -436,16 +441,15 @@ export function teamPicker(probes: readonly ProbeResult[], snap: SessionSnapshot
     });
     const planner = { provider: first, role: "planner" };
     const reviewer = { provider: other, role: "reviewer" };
-    const work = other === first ? `${first} in every role` : `${first} plans and implements, ${other} reviews`;
     options.push(
-      team("Planner + implementer + reviewer", work, [planner, { provider: first, role: "implementer" }, reviewer]),
-      team("Planner + designer + implementer + reviewer", "For anything with a user interface", [
+      team("General development", "Recommended · 3 agents", [planner, { provider: first, role: "implementer" }, reviewer]),
+      team("UI & frontend", "4 agents including a designer", [
         planner,
         { provider: other, role: "designer" },
         { provider: first, role: "implementer" },
         reviewer,
       ]),
-      team("Planner + 2 implementers + reviewer", "More in parallel; uses more quota", [
+      team("Parallel development", "4 agents · higher usage", [
         planner,
         { provider: first, role: "implementer" },
         { provider: other, role: "implementer" },
@@ -453,25 +457,25 @@ export function teamPicker(probes: readonly ProbeResult[], snap: SessionSnapshot
       ]),
     );
     options.push(
-      team("Two members, no fixed roles", "Both implement, and review each other", [
+      team("Small changes", "2 agents review each other", [
         { provider: first, role: "lead" },
         { provider: other, role: "general" },
       ]),
       {
         label: "Custom team",
-        description: "Choose every role yourself, including your own roles",
+        description: "Choose each role yourself",
         value: { type: "buildTeam", members: [], providers: [first, ...usable.filter((p) => p !== first)] },
       },
     );
   } else {
     options.push({
-      label: "Sign in to an agent",
+      label: "Connect an agent",
       description: "No agent can join a team yet",
-      value: { type: "commands", commands: ["/connect"] },
+      value: { type: "recheck" },
     });
   }
   return {
-    title: "Who should be on the team?",
+    title: "What are you working on?",
     ...(blocked.length > 0 ? { note: `Unavailable: ${blocked.join(" · ")}` } : {}),
     options,
     escLabel: "cancel",
@@ -558,17 +562,17 @@ const devCommand = (members: readonly MemberSpec[]) =>
 function teamModelsPicker(members: readonly MemberSpec[], providers: readonly string[]): GuidePicker {
   return {
     title: "Which models should the team use?",
-    note: "You can change them later with /team",
+    note: members.map((m) => `${m.role} · ${m.provider}`).join("   /   "),
     escLabel: "back",
     options: [
       {
-        label: "Default models",
-        description: members.map((m) => `${m.provider} (${m.role})`).join(", "),
+        label: "Start team",
+        description: "Use default models",
         value: { type: "commands", commands: [devCommand(members)] },
       },
       {
         label: "Choose for each member",
-        description: "Pick the agent and model behind every role",
+        description: "Customize agents and models",
         value: { type: "memberModels", members, index: 0, providers },
       },
     ],
@@ -618,7 +622,18 @@ export function memberModelPicker(
     const chosen = members.map((m, i) => (i === index ? { provider, role, ...(model ? { model } : {}) } : m));
     return index + 1 < members.length
       ? { type: "memberModels", members: chosen, index: index + 1, providers }
-      : { type: "commands", commands: [devCommand(chosen)] };
+      : {
+          type: "pick",
+          picker: {
+            title: "Review your team",
+            note: chosen.map((m) => `${m.role} · ${m.provider}/${m.model ?? "default"}`).join("  |  "),
+            escLabel: "back",
+            options: [
+              { label: "Start team", value: { type: "commands", commands: [devCommand(chosen)] } },
+              { label: "Cancel", value: { type: "close" } },
+            ],
+          },
+        };
   };
   return {
     title: `Agent and model for the ${role} (${index + 1} of ${members.length})`,
@@ -698,11 +713,10 @@ export function providerPicker(probes: readonly ProbeResult[], snap: SessionSnap
   return {
     title: "Which agent should be the Master?",
     options: probes.map((p) => {
-      const disabled = !p.available
-        ? `${p.binaryFound ? "not signed in" : "not installed"} · run /connect ${p.provider}`
-        : !snap.allowedProviders.includes(p.provider)
-          ? `not allowed here · /settings allow-provider ${p.provider}`
-          : null;
+      const status = agentStatus(p, snap);
+      const disabled = status === "blocked by project"
+        ? `not allowed here · /settings allow-provider ${p.provider}`
+        : status !== "ready" ? `${status} · run /connect ${p.provider}` : null;
       const current = p.provider === snap.masterProvider ? "current" : "";
       const usage = p.usage.source === "unknown" ? "" : p.usage.summary;
       const tier = p.capabilities.tier === "experimental" ? "experimental" : "";

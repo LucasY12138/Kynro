@@ -1,10 +1,12 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseCliInput, type ApprovalRecord, type ModelInfo, type ProviderId, type SessionEvent, type TaskNode, type TurnSummary, type UsageReading } from "@kynro/protocol";
+import type { ProbeResult } from "@kynro/adapters";
+import { agentStatus, approvalPicker, connectionPicker, sessionPicker, welcomeLines } from "./navigation.js";
 import type { KynroCli } from "../app.js";
 import { renderApprovalCard, renderDiff, renderTurnFooter } from "../render.js";
 import { AgentBar } from "./agent-bar.js";
-import { CommandMenu } from "./command-menu.js";
+import { COMMANDS, CommandMenu } from "./command-menu.js";
 import { Composer, PromptHistory } from "./composer.js";
 import type { InputEvent } from "./keys.js";
 import { Picker } from "./picker.js";
@@ -39,7 +41,10 @@ export class FullscreenApp {
   private readonly transcript = new Transcript();
   private readonly composer: Composer;
   private readonly menu = new CommandMenu();
-  private readonly agents = new AgentBar();
+  private agents = new AgentBar();
+  private probes: ProbeResult[] | null = null;
+  private probeFailed = false;
+  private probeSequence = 0;
   private readonly now: () => number;
 
   private busy = false;
@@ -120,20 +125,22 @@ export class FullscreenApp {
     this.picker = null;
     this.ask = null;
     this.goal = null;
+    this.tasks = [];
+    this.step = null;
+    this.agents = new AgentBar();
+    this.probes = null;
+    this.probeFailed = false;
     void this.refreshStep().then(() => this.screen.update(), () => {});
     const { history } = this.cli;
-    if (history.length === 0) {
-      this.transcript.add(
-        "notice",
-        "New session. Type a request, /dev to start a team, /model to choose a model, or / for all commands.",
-      );
-    }
     for (const turn of history) {
       this.transcript.add("user", turn.promptSummary);
       const text = turn.summary?.responseText || turn.responseSummary;
       if (text) this.transcript.add("assistant", text, { label: turn.masterProvider });
       if (turn.summary) this.addFooter(turn.summary);
       else this.transcript.add("notice", `Turn ended as ${turn.status}`);
+    }
+    if (!history.length && snap?.team.length) {
+      this.transcript.add("notice", "Team ready. Describe a goal or use /tasks to continue.");
     }
     if (history.length > 0) {
       this.transcript.add("notice", `Resumed ${snap?.sessionId}. Long prompts and responses above are excerpts.`);
@@ -143,14 +150,61 @@ export class FullscreenApp {
       this.screen.update();
     };
     this.nextApproval();
+    void this.checkAgents();
+  }
+
+  private async checkAgents(refresh = false): Promise<void> {
+    const sequence = ++this.probeSequence;
     this.agents.setChecking(true);
-    void this.cli
-      .checkProviders()
-      .catch(() => {})
-      .finally(() => {
+    try {
+      const probes = await this.cli.providers(refresh);
+      if (sequence !== this.probeSequence) return;
+      this.probes = probes;
+      this.probeFailed = false;
+    } catch {
+      if (sequence !== this.probeSequence) return;
+      this.probeFailed = true;
+      this.probes = null;
+    } finally {
+      if (sequence === this.probeSequence) {
         this.agents.setChecking(false);
         this.screen.update();
-      });
+      }
+    }
+  }
+
+  private get needsSetup(): boolean {
+    const snap = this.cli.snapshot;
+    if (!snap || !this.probes) {
+      return this.probeFailed && !this.agents.connected.includes(snap?.masterProvider ?? "");
+    }
+    const current = this.probes.find((p) => p.provider === snap.masterProvider);
+    return !current || agentStatus(current, snap) !== "ready";
+  }
+
+  private async connect(refresh = false): Promise<void> {
+    if (refresh || !this.probes) {
+      const checked = await this.load("Checking agents…", () => this.checkAgents(refresh));
+      if (checked === null) return;
+    }
+    const snap = this.cli.snapshot;
+    if (snap && this.probes) this.open(connectionPicker(this.probes, snap));
+    else this.transcript.add("error", "Could not check agents. Run /doctor to diagnose the connection.");
+  }
+
+  private async openApprovals(): Promise<void> {
+    const snap = await this.load("Checking pending actions…", () => this.cli.refreshSnapshot());
+    if (!snap) return;
+    const pending = snap.pendingApprovals;
+    if (!pending.length) {
+      this.approval = null;
+      this.transcript.add("notice", "No pending approvals.");
+    } else {
+      if (this.approval) this.postponed.add(this.approval.record.id);
+      this.approval = null;
+      this.open(approvalPicker(pending));
+    }
+    this.screen.update();
   }
 
   private addFooter(summary: TurnSummary): void {
@@ -234,6 +288,23 @@ export class FullscreenApp {
     const command = parseCliInput(input);
     const team = this.cli.snapshot?.team ?? [];
     switch (command.kind) {
+      case "connect":
+        if (!command.provider) return this.connect(true);
+        break;
+      case "resume":
+        if (!command.sessionId) {
+          const sessions = this.cli.savedSessions();
+          if (sessions.length) this.open(sessionPicker(sessions));
+          else this.notify("No previous sessions. Type a request to start.");
+          return;
+        }
+        break;
+      case "approve":
+      case "deny":
+        if (!command.approvalId) return this.openApprovals();
+        break;
+      case "approvals":
+        return this.openApprovals();
       case "model":
         if (!command.target) return this.openProviders();
         break;
@@ -302,6 +373,9 @@ export class FullscreenApp {
     this.refreshUsage(this.agents.connected);
 
     const last = parseCliInput(inputs.at(-1)!);
+    if (last.kind === "connect" || last.kind === "doctor" || last.kind === "model") {
+      void this.checkAgents(last.kind === "model" && ok && this.needsSetup);
+    }
     const toMaster = last.kind === "prompt" && (this.cli.snapshot?.team.length ?? 0) > 0;
     if (TEAM_COMMANDS.has(last.kind) || toMaster) {
       const goal = delegated ?? /^\/plan\s+--auto\s+([\s\S]+)/.exec(inputs.at(-1)!)?.[1] ?? null;
@@ -327,7 +401,10 @@ export class FullscreenApp {
       exit = result.shouldExit ?? false;
       ok = !result.output.startsWith("[ERR]") && !result.failed;
       goal = result.goal ?? null;
-      if (this.cli.sessionId !== sessionBefore) this.showSession();
+      if (this.cli.sessionId !== sessionBefore) {
+        this.showSession();
+        return { ok, exit, goal };
+      }
       if (result.summary) {
         this.settleResponse(result.summary);
         this.addFooter(result.summary);
@@ -338,7 +415,15 @@ export class FullscreenApp {
     } catch (error) {
       ok = false;
       if (this.cancelling) this.transcript.add("notice", "Interrupted.");
-      else this.transcript.add("error", (error as Error).message);
+      else {
+        const message = (error as Error).message;
+        this.transcript.add("error", message);
+        if (/login|authentication|not signed in|unavailable|not found on PATH/i.test(message)) {
+          this.transcript.add("notice", "Use /connect to set up an agent or /model to switch.");
+        } else if (input.startsWith("/resume")) {
+          this.transcript.add("notice", "Use /resume to choose a saved session.");
+        }
+      }
     }
     return { ok, exit, goal };
   }
@@ -371,6 +456,7 @@ export class FullscreenApp {
 
   private open(spec: GuidePicker, back: GuidePicker[] = [], guarded = false): void {
     this.ask = null;
+    this.flash = null;
     this.picker = { menu: new Picker(spec), shownAt: this.now(), guarded, back };
     this.transcript.toBottom();
     this.screen.update();
@@ -399,13 +485,24 @@ export class FullscreenApp {
   private async openTeam(): Promise<void> {
     const probes = await this.load("Checking available agents…", () => this.cli.providers());
     const snap = this.cli.snapshot;
-    if (probes && snap) this.open(teamPicker(probes, snap));
+    if (probes && snap) {
+      this.probes = probes;
+      this.probeFailed = false;
+      if (this.needsSetup) {
+        this.transcript.add("notice", "Choose the agent that will lead the team, then use /dev to pick its members.");
+        this.open(connectionPicker(probes, snap));
+      } else this.open(teamPicker(probes, snap));
+    }
   }
 
   private async openProviders(): Promise<void> {
     const probes = await this.load("Checking available agents…", () => this.cli.providers());
     const snap = this.cli.snapshot;
-    if (probes && snap) this.open(providerPicker(probes, snap));
+    if (probes && snap) {
+      this.probes = probes;
+      this.probeFailed = false;
+      this.open(this.needsSetup ? connectionPicker(probes, snap) : providerPicker(probes, snap));
+    }
   }
 
   private async openModels(provider: string, back: GuidePicker[]): Promise<void> {
@@ -479,6 +576,30 @@ export class FullscreenApp {
       }
       case "provider":
         return this.openModels(action.provider, back);
+      case "inspect": {
+        const record = this.cli.snapshot?.pendingApprovals.find((a) => a.id === action.id);
+        if (record) this.showApproval(record);
+        else this.notify("This request is no longer pending.");
+        return;
+      }
+      case "recheck":
+        return this.connect(true);
+      case "setup": {
+        const p = action.probe;
+        const install = !p.binaryFound ? `Install the official ${p.provider} CLI on PATH first. ` : "";
+        const failed = p.binaryFound && p.loginStatus !== "unauthenticated";
+        const guidance = failed ? p.issues[0] ?? "Agent check failed. Run diagnostics for details." : p.connectHint;
+        this.transcript.add("notice", install + guidance);
+        this.open({
+          title: `Set up ${p.provider} in another terminal`,
+          escLabel: "back",
+          options: [
+            { label: "Check again", value: { type: "recheck" } },
+            { label: "Run diagnostics", value: { type: "commands", commands: ["/doctor"] } },
+          ],
+        }, back);
+        return;
+      }
       case "close":
         return;
     }
@@ -532,10 +653,16 @@ export class FullscreenApp {
       return;
     }
     if (this.approval?.record.id === record.id) return;
+    this.showApproval(record);
+  }
+
+  private showApproval(record: ApprovalRecord): void {
+    this.postponed.delete(record.id);
+    this.flash = null;
     this.approval = { record, shownAt: this.now() };
     // The full command goes into the conversation, where it wraps and scrolls.
     this.transcript.add("styled", "", {
-      view: (width) => renderApprovalCard(record, { styled: true, columns: width }),
+      view: (width) => renderApprovalCard(record, { styled: true, columns: width, interactive: true }),
     });
     this.transcript.toBottom();
   }
@@ -556,20 +683,21 @@ export class FullscreenApp {
   }
 
   private onInput(event: InputEvent): void {
+    if (event.type !== "wheel") this.flash = null;
     if (event.type === "wheel") {
       this.transcript.scroll(event.direction === "up" ? WHEEL_LINES : -WHEEL_LINES);
       return;
     }
     if (this.pickerActive && !(event.type === "key" && (event.ctrl ? !["n", "p"].includes(event.name) : /^page/.test(event.name)))) {
       this.onPickerInput(event);
-      this.menu.update(this.composer.text, !this.composer.browsingHistory);
+      this.updateMenu();
       return;
     }
     if (event.type === "text") {
       if (this.approval && !this.busy && !this.composer.text) {
         const key = event.text.toLowerCase();
         if (key === "y" || key === "n") {
-          if (this.now() - this.approval.shownAt >= APPROVAL_GUARD_MS) this.decide(key === "y");
+          if (this.transcript.following && this.now() - this.approval.shownAt >= APPROVAL_GUARD_MS) this.decide(key === "y");
           return;
         }
       }
@@ -579,7 +707,16 @@ export class FullscreenApp {
     } else {
       this.onKey(event);
     }
-    this.menu.update(this.composer.text, !this.composer.browsingHistory);
+    this.updateMenu();
+  }
+
+  private updateMenu(): void {
+    this.menu.update(this.composer.text, !this.composer.browsingHistory && !this.pickerActive, {
+      needsSetup: this.needsSetup,
+      pending: Boolean(this.cli.snapshot?.pendingApprovals.length),
+      team: Boolean(this.cli.snapshot?.team.length),
+      tasks: this.tasks.length > 0,
+    });
   }
 
   private onKey(key: Extract<InputEvent, { type: "key" }>): void {
@@ -639,6 +776,7 @@ export class FullscreenApp {
 
   private onEscape(): void {
     if (this.menu.isOpen) this.menu.dismiss();
+    else if (!this.busy && !this.transcript.following) this.transcript.toBottom();
     else if (this.ask && !this.busy) {
       if (this.ask.initial === this.composer.text) this.composer.setText("");
       this.ask = null;
@@ -646,7 +784,7 @@ export class FullscreenApp {
     else if (this.busy) this.interrupt();
     else if (this.approval) {
       this.postponed.add(this.approval.record.id);
-      this.notify(`Postponed. Decide later with /approve or /deny ${this.approval.record.id}`);
+      this.notify("Postponed. Use /approvals to decide later.");
       this.approval = null;
       this.nextApproval();
     } else this.transcript.toBottom();
@@ -674,14 +812,31 @@ export class FullscreenApp {
   }
 
   private onEnter(): void {
-    const command = this.menu.selected;
-    if (command && command.name !== this.composer.text) {
-      this.complete();
-      if (command.args) return;
-    }
     if (!this.ready || this.busy) {
-      if (this.composer.text) this.notify(this.busy ? "Still working. Press Esc to interrupt; your draft is kept." : "Starting…");
+      if (this.composer.text) this.notify(this.busy ? "Still working. Esc interrupts. Draft kept." : "Starting…");
       return;
+    }
+    const command = this.menu.selected;
+    if (command && command.name !== this.composer.text.toLowerCase()) {
+      this.complete();
+      // Required arguments and lifecycle commands always need deliberate input.
+      if (command.args.startsWith("<") || ["/background", "/stop", "/quit"].includes(command.name)) return;
+    }
+    const draft = this.composer.text;
+    if (!this.ask && !this.approval && !draft.trimStart().startsWith("/")) {
+      if (this.needsSetup) {
+        void this.connect();
+        return;
+      }
+      if (draft.trim() && !this.probes && !this.agents.connected.includes(this.cli.snapshot?.masterProvider ?? "")) {
+        // Enter may arrive before the first probe. Never send a draft edited during the wait.
+        void this.load("Checking agents…", () => this.checkAgents()).then((checked) => {
+          if (checked === null || draft !== this.composer.text) return;
+          if (this.probeFailed) this.notify("Check failed. Use /doctor to retry.");
+          else this.onEnter();
+        });
+        return;
+      }
     }
     const input = this.composer.submit();
     if (input) {
@@ -708,38 +863,52 @@ export class FullscreenApp {
 
     const prompt = this.composer.render(width - 6, Math.max(1, Math.min(6, height - 7)));
     const picker = this.pickerActive ? this.picker!.menu : null;
-    const box = picker ? picker.render(width, Math.max(5, Math.min(14, height - 6))) : this.promptBox(prompt.rows, width);
+    // Give a pending command the full viewport. Typing brings the editor back.
+    const deciding = this.approval && !this.busy && !this.composer.text;
+    const box = picker
+      ? picker.render(width, Math.max(5, Math.min(14, height - 6)))
+      : deciding ? [] : this.promptBox(prompt.rows, width);
 
     let free = height - box.length - 1; // the hint row is always shown
-    const bar = this.agents.render(width, Math.max(1, Math.min(4, free - 5)), this.cli.snapshot?.masterProvider ?? null);
-    const shownBar = free - bar.length >= 2 ? bar : [];
+    const snap = this.cli.snapshot;
+    const bar = this.probeFailed && !this.agents.connected.length
+      ? [style.warn("Agent check failed · /doctor")]
+      : this.agents.render(width, Math.max(1, Math.min(4, free - 5)), snap?.masterProvider ?? null);
+    const shownBar = !picker && !this.approval && free - bar.length >= 2 ? bar : [];
     free -= shownBar.length;
     const header = free >= 4 ? [this.header(width)] : [];
     free -= header.length;
 
-    const menu = this.menu.isOpen ? this.menu.render(width, Math.max(1, Math.min(8, free - 2))) : [];
+    const menu = this.menu.isOpen && !picker ? this.menu.render(width, Math.max(1, Math.min(8, free - 2))) : [];
     free -= menu.length;
     let status: string[] = [];
     if (this.approval && !this.busy) status = [this.approvalPrompt()];
     else if (!this.ready) status = [style.muted("Starting session…")];
     else if (this.busy) status = this.statusLines(width);
-    else if (this.ask) status = [`${style.accent("◆")} ${style.bold(this.ask.title)}  ${style.muted("enter to continue · esc to skip")}`];
+    else if (this.ask) status = [`${style.accent("◆")} ${style.bold(this.ask.title)}`];
+    else if (!picker && !menu.length && this.composer.text.startsWith("/")) {
+      const name = this.composer.text.split(/\s/)[0]!.toLowerCase();
+      const command = COMMANDS.find((c) => c.name === name);
+      if (command?.args) status = [style.muted(`${command.name} ${command.args}`)];
+    }
     status = status.slice(0, Math.max(1, Math.floor(free / 3)));
     free -= status.length;
-    const team = this.cli.live.teamLines(width, this.frame);
-    const shownTeam = this.busy && team.length > 0 && free - team.length >= 5 ? team : [];
+    const shownTeam = this.busy ? this.cli.live.teamLines(width, this.frame, Math.max(0, free - 3)) : [];
     free -= shownTeam.length;
 
     const view = this.transcript.viewport(width, Math.max(0, free));
+    if (!this.transcript.last && snap && this.ready && !picker && !this.menu.isOpen && !this.busy && !snap.team.length && free > 0) {
+      view.push(...welcomeLines(snap, this.probes, this.probeFailed && this.needsSetup, width, free));
+    }
     const top = [...header, ...view, ...Array.from({ length: Math.max(0, free - view.length) }, () => "")];
     const above = [...top, ...shownTeam, ...status, ...menu];
     const rows = [...above, ...box, ...shownBar, this.hints(width)].map(pad);
-    if (picker) return { rows, cursor: null };
+    if (picker || deciding) return { rows, cursor: null };
     return { rows, cursor: { row: above.length + 1 + prompt.row, col: 1 + 4 + prompt.col } };
   }
 
   private statusLines(width: number): string[] {
-    const hint = this.cancelling ? " · interrupting…" : " · esc to interrupt";
+    const hint = this.cancelling ? " · interrupting…" : "";
     const lines = this.cli.live.statusLines(width, hint, this.frame);
     return lines.length > 0 ? lines : [style.muted(`Working…${hint}`)];
   }
@@ -747,7 +916,7 @@ export class FullscreenApp {
   private approvalPrompt(): string {
     const { record } = this.approval!;
     const command = oneLine([record.command, ...record.args].join(" ")) || record.actionKind;
-    return `${style.warn("⚠ Approval required")}  ${style.bold("y")} allow  ${style.bold("n")} deny  ${style.bold("esc")} later  ${style.muted(command)}`;
+    return `${style.warn("⚠ Approval required")}  ${style.bold(command)}`;
   }
 
   private header(width: number): string {
@@ -756,10 +925,13 @@ export class FullscreenApp {
     const master = `${snap.masterProvider ?? "no master"}${snap.masterModel ? `/${snap.masterModel}` : ""}`;
     const home = homedir();
     const root = snap.projectRoot.startsWith(`${home}/`) ? `~${snap.projectRoot.slice(home.length)}` : snap.projectRoot;
-    const left = `${style.brand(style.bold("◆ KYNRO"))}  ${providerColor(snap.masterProvider ?? "")(master)}  ${style.muted(root)}`;
-    const right = style.muted(`${snap.mode === "background" ? "background · " : ""}${snap.sessionId}`);
-    const gap = width - visibleWidth(left) - visibleWidth(right);
-    return gap >= 2 ? left + " ".repeat(gap) + right : left;
+    const title = `${style.brand(style.bold("◆ KYNRO"))}  ${providerColor(snap.masterProvider ?? "")(master)}`;
+    const mode = snap.team.length ? `Team of ${snap.team.length}` : "Solo";
+    const right = style.muted(snap.mode === "background" ? `Background · ${mode}` : mode);
+    const room = width - visibleWidth(right) - 2;
+    const path = visibleWidth(title) + visibleWidth(root) + 2 <= room ? root : root.split("/").at(-1) || root;
+    const left = truncateVisible(`${title}  ${style.muted(oneLine(path))}`, room);
+    return left + " ".repeat(Math.max(2, width - visibleWidth(left) - visibleWidth(right))) + right;
   }
 
   private promptBox(rows: readonly string[], width: number): string[] {
@@ -776,22 +948,33 @@ export class FullscreenApp {
   }
 
   private placeholder(): string {
-    if (this.approval && !this.busy) return "y to allow, n to deny";
     if (this.ask && !this.busy) return this.ask.placeholder;
-    return this.busy ? "Draft your next request" : "Describe a task, or type / for commands";
+    if (this.busy) return "Draft your next request";
+    return this.needsSetup ? "Enter to set up an agent" : "Describe a task, or type / for commands";
   }
 
   private hints(width: number): string {
     if (this.flash) return style.warn(this.flash.text);
+    if (this.pickerActive) return style.muted(this.picker!.menu.hints(width));
+    if (this.menu.isOpen) return style.muted(width < 44
+      ? "↑↓ move  enter pick  tab fill  esc end"
+      : width < 60 ? "↑↓ move · enter pick · tab fill · esc close"
+      : "↑↓ navigate · enter select · tab complete · esc close");
+    if (this.busy) return style.muted(this.cancelling ? "Interrupting…" : "esc to interrupt · pgup/pgdn scroll");
+    if (!this.ready) return "";
+    if (!this.transcript.following) {
+      return style.accent(`${this.transcript.hasUnseen ? "↓ new output" : "scrolled up"} · esc to return`);
+    }
+    if (this.approval) return style.warn(this.composer.text
+      ? "esc later · ctrl+c clear draft"
+      : width >= 47 ? "y allow once · n deny · esc later · pgup scroll" : "y allow once · n deny · esc later");
+    if (this.ask) return style.muted("enter continue · esc cancel");
     const pending = this.cli.snapshot?.pendingApprovals.length ?? 0;
     const parts = [
-      ...(this.transcript.hasUnseen ? [style.accent("↓ new output below")] : []),
-      ...(!this.transcript.following ? [style.accent(this.busy ? "scrolled up" : "scrolled up · esc to return")] : []),
-      ...(pending > 0 ? [style.warn(`${pending} approval${pending === 1 ? "" : "s"} pending`)] : []),
-      ...(this.step?.hint && !this.busy && !this.pickerActive && !this.ask
-        ? [style.accent(`next: ${this.step.hint}${this.step.picker ? " · /tasks" : " · /plan"}`)]
-        : []),
-      ...["enter send", "ctrl+j newline", "pgup/pgdn scroll", "ctrl+c exit"].map((h) => style.muted(h)),
+      ...(pending ? [style.warn(`${pending} pending · /approvals`)] : []),
+      ...(this.step?.hint ? [style.accent(`next: ${this.step.hint}${this.step.picker ? " · /tasks" : ""}`)] : []),
+      ...[this.needsSetup && !this.composer.text.startsWith("/") ? "enter setup" : "enter send",
+        "/ commands", "ctrl+j newline", "pgup/pgdn scroll", "ctrl+c exit"].map((h) => style.muted(h)),
     ];
     let row = "";
     for (const part of parts) {

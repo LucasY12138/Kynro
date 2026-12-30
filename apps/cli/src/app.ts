@@ -58,7 +58,7 @@ import {
 import { LiveView } from "./tui/live-view.js";
 import { TerminalLauncher } from "./tui/terminal-launcher.js";
 import { canUseAltScreen } from "./tui/screen.js";
-import { COMMANDS } from "./tui/command-menu.js";
+import { COMMANDS, suggestCommand } from "./tui/command-menu.js";
 import { FullscreenApp } from "./tui/fullscreen.js";
 import { nextStep } from "./tui/team-guide.js";
 import { renderMarkdown } from "./tui/markdown.js";
@@ -134,7 +134,7 @@ export class KynroCli {
     this.fixedColumns = opts.columns;
     this.noAltScreen = opts.noAltScreen ?? false;
     this.styled = opts.styled ?? Boolean(process.stdout.isTTY && supportsColor() && !opts.write);
-    this.autoLaunchTerminals = opts.autoLaunchTerminals ?? this.styled;
+    this.autoLaunchTerminals = opts.autoLaunchTerminals ?? false;
     this.writeFn = opts.write ?? ((text) => process.stdout.write(`${text}\n`));
     this.liveView = new LiveView({
       enabled: this.styled && !opts.write,
@@ -163,6 +163,28 @@ export class KynroCli {
   /** Earlier turns of the attached session, oldest first. */
   get history(): readonly TurnRecord[] {
     return this.turns;
+  }
+
+  /** Keep session titles local and reuse the already redacted turn summary. */
+  savedSessions() {
+    const store = new SessionStore({ dbPath: this.dbPath });
+    try {
+      return store.listSessions(21)
+        .filter((s) => s.sessionId !== this.sessionId)
+        .slice(0, 20)
+        .map((s) => {
+          const tasks = store.listTasks(s.sessionId);
+          return sanitizeDeep({
+            id: s.sessionId, updatedAt: s.updatedAt, status: s.status,
+            title: store.firstPrompt(s.sessionId) ?? tasks[0]?.title ?? "Untitled session",
+            agent: s.team.length ? `Team of ${s.team.length}` : s.masterProvider ?? "No agent",
+            pending: s.pendingApprovals.length,
+            review: tasks.some((task) => task.status === "reported"),
+          });
+        });
+    } finally {
+      store.close();
+    }
   }
 
   get live(): LiveView {
@@ -197,8 +219,8 @@ export class KynroCli {
   }
 
   /** Provider status for menus; reuses a check that is recent or still running. */
-  async providers(): Promise<ProbeResult[]> {
-    if (this.probes && Date.now() - this.probes.at < PROBE_TTL_MS) return this.probes.result;
+  async providers(refresh = false): Promise<ProbeResult[]> {
+    if (!refresh && this.probes && Date.now() - this.probes.at < PROBE_TTL_MS) return this.probes.result;
     return this.client ? this.probeProviders(this.client) : [];
   }
 
@@ -262,7 +284,9 @@ export class KynroCli {
     if (!res.ok) return { output: `[ERR] Plan rejected: ${res.reason ?? "invalid DAG"}` };
     return {
       output: [
-        `[OK] Plan validated (mode=${res.mode}, waves=${res.waves.map((w) => `[${w.join(",")}]`).join(" -> ")})`,
+        this.styled
+          ? style.success("✓ Plan ready for review")
+          : `[OK] Plan validated (mode=${res.mode}, waves=${res.waves.map((w) => `[${w.join(",")}]`).join(" -> ")})`,
         renderTasks(res.tasks, { styled: this.styled, columns }),
       ].join("\n"),
     };
@@ -304,7 +328,6 @@ export class KynroCli {
   }
 
   async openSession(sessionId?: string, initialProvider?: ProviderId): Promise<SessionSnapshot> {
-    await this.close();
     mkdirSync(this.runtimeDir, { recursive: true, mode: 0o700 });
 
     const id = sessionId ?? `sess_${randomUUID().slice(0, 8)}`;
@@ -323,6 +346,8 @@ export class KynroCli {
         store.close();
       }
     }
+    await this.close();
+    this.liveView.syncTeamMembers([]);
     if (this.detached) {
       const snap = await this.connectDaemon(options);
       this.configureTerminalLauncher(socketPath, socketPath + ".token", false);
@@ -612,7 +637,7 @@ export class KynroCli {
 
         const lines = [
           this.styled
-            ? `${style.success("✓")} Initialized ${style.bold(String(res.members.length))} team member(s) ${style.subtle(`(parallelWorktrees=${res.parallelWorktreesEnabled})`)}`
+            ? `${style.success("✓")} ${res.members.length} team members · ${res.parallelWorktreesEnabled ? "isolated worktrees" : "parallel worktrees unavailable"}`
             : `[OK] /dev initialized ${res.members.length} team member(s) (parallelWorktrees=${res.parallelWorktreesEnabled})`,
           renderTeam(res.members, {
             ...renderOpts,
@@ -839,9 +864,9 @@ export class KynroCli {
           return { output: "[ERR] Usage: /review <taskId> <reviewerId>" };
         }
         this.liveView.startCommand(`Cross-reviewing ${parsed.taskId} with ${parsed.reviewerId}…`);
-        let res: { ok: boolean; verified: boolean; reason?: string; comments?: string };
+        let res: { ok: boolean; verified: boolean; reason?: string; comments?: string; appliedPaths?: string[] };
         try {
-          res = await this.rpc<{ ok: boolean; verified: boolean; reason?: string; comments?: string }>(client, "review.run",
+          res = await this.rpc<typeof res>(client, "review.run",
             { taskId: parsed.taskId, reviewerInstanceId: parsed.reviewerId },
             NO_TIMEOUT,
           );
@@ -849,6 +874,12 @@ export class KynroCli {
           this.liveView.finishCommand();
         }
         if (!res.ok) return { output: `[ERR] Cross-review rejected: ${res.reason}` };
+        if (this.styled) {
+          const status = res.verified
+            ? style.success(`✓ ${parsed.taskId} · tests passed · reviewed and applied`)
+            : style.warn(`○ ${parsed.taskId} · changes requested · not applied`);
+          return { output: [status, ...(res.appliedPaths ?? []).map((path) => `  ${path}`), res.comments].filter(Boolean).join("\n") };
+        }
         return {
           output: `[OK] Cross-review recorded for ${parsed.taskId} (verified=${res.verified})\n${res.comments ?? ""}`,
         };
@@ -880,6 +911,11 @@ export class KynroCli {
       case "usage": {
         const readings = await this.rpc<UsageReading[]>(client, "usage.read");
         return { output: renderUsage(readings, renderOpts) };
+      }
+
+      case "approvals": {
+        const pending = (await this.refreshSnapshot())?.pendingApprovals ?? [];
+        return { output: pending.map((a) => renderApprovalCard(a, renderOpts)).join("\n") || "No pending approvals." };
       }
 
       case "approve": {
@@ -981,10 +1017,11 @@ export class KynroCli {
         return { output: renderTurnSummary(summary, renderOpts), summary };
       }
 
-      case "unknown":
-        return {
-          output: `[ERR] Unknown command '${parsed.command}'. Type /help for commands.`,
-        };
+      case "unknown": {
+        const suggestion = suggestCommand(parsed.command);
+        const hint = suggestion ? `Did you mean ${suggestion}?` : "Type /help for commands.";
+        return { output: `[ERR] Unknown command '${parsed.command}'.\n${hint}` };
+      }
     }
   }
 

@@ -40,6 +40,7 @@ registry.register(
   new FakeAdapter({
     provider: "codex",
     version: "0.180.0",
+    available: !process.argv.includes("--missing-master"),
     remainingPercent: 64,
     windows: windows(64, 91),
     models: [{ id: "big-1", name: "Big One", isDefault: true }, { id: "small-1", name: "Small One" }],
