@@ -60,6 +60,7 @@ export interface JsonRpcChannel {
   send(msg: unknown): void;
   request(method: string, params: unknown, timeoutMs?: number): Promise<unknown>;
   onEvent(listener: (msg: Record<string, unknown>) => void): () => void;
+  onClose(listener: () => void): () => void;
   close(): Promise<void>;
 }
 
@@ -79,6 +80,7 @@ export function spawnJsonRpcChannel(
     stdio: ["pipe", "pipe", "ignore"],
   });
 
+  const closeListeners = new Set<() => void>();
   let seqId = 0;
   let closed = false;
   const waiting = new Map<string | number, (msg: Record<string, unknown> | null) => void>();
@@ -98,16 +100,16 @@ export function spawnJsonRpcChannel(
   }
 
   child.stdin.on("error", () => {});
-  child.on("error", () => {
+  function disconnected(): void {
+    if (closed) return;
     closed = true;
+    for (const listener of closeListeners) listener();
+    closeListeners.clear();
     for (const cb of waiting.values()) cb(null);
     waiting.clear();
-  });
-  child.on("exit", () => {
-    closed = true;
-    for (const cb of waiting.values()) cb(null);
-    waiting.clear();
-  });
+  }
+  child.on("error", disconnected);
+  child.on("exit", disconnected);
 
   function send(msg: unknown): void {
     if (closed) return;
@@ -219,6 +221,10 @@ export function spawnJsonRpcChannel(
     },
     send,
     request,
+    onClose(listener) {
+      closeListeners.add(listener);
+      return () => closeListeners.delete(listener);
+    },
     onEvent(listener) {
       listeners.add(listener);
       return () => {

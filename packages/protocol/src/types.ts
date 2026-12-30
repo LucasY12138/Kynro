@@ -266,12 +266,14 @@ export interface TurnSummary {
   masterEpoch: number;
   status: "completed" | "cancelled" | "failed" | "waiting_approval";
   responseText: string;
+  failureReason?: "quota_exhausted" | "timeout" | "disconnect";
   appliedChanges: string[];
   unappliedChanges: string[];
   failedActions: string[];
   pendingApprovals: string[];
   testsRun: Array<{ command: string; passed: boolean; exitCode: number }>;
   durationMs: number;
+  failoverNotice?: string;
 }
 
 export type WorkerMethod =
@@ -294,6 +296,7 @@ export type WorkerMethod =
   | "plan.create"
   | "tasks.list"
   | "task.assign"
+  | "task.run"
   | "message.send"
   | "message.broadcast"
   | "message.discuss"
@@ -346,6 +349,7 @@ export type ParsedCliCommand =
   | { kind: "chat"; to?: string; message?: string }
   | { kind: "broadcast"; message?: string }
   | { kind: "discuss"; topic?: string }
+  | { kind: "run"; args: string[] }
   | { kind: "review"; taskId?: string; reviewerId?: string }
   | { kind: "background"; args: string[] }
   | { kind: "status" }

@@ -73,6 +73,7 @@ export const WORKER_METHODS: readonly WorkerMethod[] = [
   "plan.create",
   "tasks.list",
   "task.assign",
+  "task.run",
   "message.send",
   "message.broadcast",
   "message.discuss",

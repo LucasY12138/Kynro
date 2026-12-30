@@ -15,10 +15,8 @@
     "kynro": "./apps/cli/dist/bin.js"
   },
   "files": [
-    "apps/*/dist/**",
-    "apps/*/package.json",
-    "packages/*/dist/**",
-    "packages/*/package.json",
+    "apps/cli/dist/bin.js",
+    "apps/cli/dist/daemon.js",
     "README.md",
     "LICENSE",
     "SECURITY.md",
@@ -26,9 +24,9 @@
     "docs/**"
   ],
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && esbuild apps/cli/src/bin.ts apps/cli/src/daemon.ts --bundle --platform=node --format=esm --target=node24 --outdir=apps/cli/dist --sourcemap",
     "clean": "tsc -b --clean",
-    "typecheck": "tsc -b --noEmit && tsc -p tsconfig.phase0.json --noEmit",
+    "typecheck": "tsc -b && tsc -p tsconfig.phase0.json --noEmit",
     "test": "npm run build && node --test packages/*/dist/**/*.test.js apps/*/dist/**/*.test.js tests/*.test.mjs examples/custom-adapter/*.test.mjs",
     "test:phase0": "node --test phase0/*.test.ts",
     "test:all": "npm test && npm run test:phase0",
@@ -41,6 +39,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.19.5",
+    "esbuild": "^0.28.2",
     "prettier": "^3.6.2",
     "typescript": "^5.9.3"
   }

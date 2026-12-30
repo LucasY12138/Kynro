@@ -302,4 +302,17 @@ export const MIGRATIONS: readonly Migration[] = [
       DROP TABLE IF EXISTS team_members;
     `,
   },
+  {
+    version: 4,
+    name: "0004_session_task_names",
+    upSql: `
+      ALTER TABLE tasks ADD COLUMN local_id TEXT;
+      UPDATE tasks SET local_id = id;
+      CREATE UNIQUE INDEX idx_task_name ON tasks(session_id, local_id);
+    `,
+    downSql: `
+      DROP INDEX idx_task_name;
+      ALTER TABLE tasks DROP COLUMN local_id;
+    `,
+  },
 ];

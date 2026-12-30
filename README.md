@@ -136,13 +136,18 @@ Launch an isolated team—including multiple instances of the same provider (`co
 
 ```text
 kynro> /dev codex:backend agy:frontend
-kynro> /plan login
+kynro> /plan --auto Implement login in frontend.ts and backend.ts
 kynro> /tasks
 kynro> /chat agy#1 Use AUTH_401 for invalid credentials
 kynro> /broadcast Contract v1 locked; ready for integration
 kynro> /discuss Should refresh tokens rotate on every login?
-kynro> /review frontend codex#1
+kynro> /run --ready
+kynro> /review <taskId> <reviewerId>
 ```
+
+Check the task IDs, owners and paths in `/tasks` before running a wave. Choose a reviewer other than the assigned author. Repeat `/run --ready` after reviewing the prerequisites. For a single task, use `/plan <goal>` and `/run task-1 src/example.mjs`.
+
+Team execution currently targets committed Git projects with Node tests discoverable by `node --test`. Each participant receives text context in a fresh session. Kynro stages proposed text files in a worktree, runs the tests with Node filesystem permissions, and checks the candidate again on review. At least one test must pass and the test process must exit successfully. An approved candidate is applied as unstaged changes. The stored candidate must fit the 64,000-character artifact limit without redaction.
 
 > **Verification Guarantee**: Self-review (`reviewer === author`), failing tests, fake completion claims, and stale diffs after edits are all rejected automatically.
 

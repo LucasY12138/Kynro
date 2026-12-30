@@ -9,6 +9,7 @@ All runtime functionality uses Node.js built-in modules (`node:sqlite`, `node:ne
 | --- | --- | --- |
 | `typescript` | Apache-2.0 | Strict TypeScript compiler (`tsc -b`) |
 | `@types/node` | MIT | Node.js TypeScript type definitions |
+| `esbuild` | MIT | Bundle the standalone CLI and worker for npm |
 | `prettier` | MIT | Code formatting |
 
 ## External Native CLIs (User-Installed, Not Bundled)

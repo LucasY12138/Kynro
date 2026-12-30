@@ -154,7 +154,7 @@ export function isPrivateCredentialPath(targetPath: string, relPath: string): bo
   if (base.endsWith(".pem") || base.endsWith(".key") || base.endsWith(".p12")) {
     return true;
   }
-  if (relPath.replaceAll("\\", "/").startsWith(".git/")) {
+  if (/(^|\/)(?:\.git|\.kynro)(?:\/|$)/i.test(relPath.replaceAll("\\", "/"))) {
     return true;
   }
   return false;

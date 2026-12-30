@@ -191,6 +191,9 @@ export class AgyAdapter implements AgentAdapter {
       30000,
     )) as { sessionId?: string; models?: { currentModelId?: string } };
     if (!res?.sessionId) throw new Error("agy session/new returned no sessionId");
+    if (opts.model && opts.model !== res.models?.currentModelId) {
+      await channel.request("session/set_model", { sessionId: res.sessionId, modelId: opts.model });
+    }
     this.sessionId = res.sessionId;
     return {
       provider: "agy",
@@ -211,6 +214,7 @@ export class AgyAdapter implements AgentAdapter {
           { cwd: opts.cwd, mcpServers: [], sessionId: nativeSessionRef },
           30000,
         );
+        if (opts.model) await channel.request("session/set_model", { sessionId: nativeSessionRef, modelId: opts.model });
         this.sessionId = nativeSessionRef;
         return {
           provider: "agy",
@@ -264,12 +268,17 @@ export class AgyAdapter implements AgentAdapter {
           ? "completed"
           : res?.stopReason === "cancelled"
             ? "cancelled"
-            : "completed";
-      return { status, responseText: responseText.trim() };
+            : "failed";
+      return {
+        status, responseText: responseText.trim(),
+        ...(status === "failed" ? { error: `ACP stopped: ${res?.stopReason ?? "unknown"}` } : {}),
+      };
     } catch (err) {
       return {
         status: "failed",
         responseText: responseText.trim(),
+        ...(this.channel?.isClosed ? { failureReason: "disconnect" as const } :
+          (err as Error).message.includes("timed out") ? { failureReason: "timeout" as const } : {}),
         error: (err as Error).message,
       };
     } finally {

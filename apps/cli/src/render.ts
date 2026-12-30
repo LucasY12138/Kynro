@@ -43,11 +43,14 @@ export function renderHelp(): string {
     "  /agents                           List active team members, instance IDs, roles, and worktrees",
     "  /team role <instanceId> <role>    Update team member role (lead/frontend/backend/reviewer/qa)",
     "  /plan [login|custom...]           Create and validate an acyclic task DAG",
+    "  /plan --auto <goal>               Ask the Master to propose a task DAG",
+    "  /run --ready                      Run ready tasks in parallel across team members",
     "  /assign <taskId> <instanceId>     Assign task and reserve file leases",
     "  /tasks                            Show task DAG, dependencies, owners, status, and evidence",
     "  /chat <instanceId> <message>      Send policy-checked message via durable outbox",
     "  /broadcast <message>              Send per-recipient tracked broadcast to the team",
     "  /discuss <topic>                  Run bounded multi-agent discussion with loop detection",
+    "  /run <taskId> [paths...]          Implement a ready task in isolation and run Node tests",
     "  /review <taskId> <reviewerId>     Run independent cross-review verification",
     "  /background [minutes] --confirm   Opt into background mode with persisted TTL & budget consent",
     "  /status                           Show current session state, epoch, team, and pending approvals",
@@ -83,7 +86,7 @@ export function renderTasks(tasks: readonly TaskNode[]): string {
       ? `tests=${t.evidence.testsPassed ? "PASS" : "FAIL"} diff=${t.evidence.diffHash.slice(0, 8)}`
       : "no-evidence";
     lines.push(
-      `- [${t.status.toUpperCase()}] ${t.id}: ${t.title} | owner=${t.ownerInstanceId ?? "unassigned"} | deps=[${deps}] | ${ev}`,
+      `- [${t.status.toUpperCase()}] ${t.id}: ${t.title} | owner=${t.ownerInstanceId ?? "unassigned"} | deps=[${deps}] | paths=[${t.claimedPaths.join(",")}] | ${ev}`,
     );
   }
   return lines.join("\n");
@@ -171,6 +174,7 @@ export function renderTurnSummary(summary: TurnSummary): string {
           : "[FAILED]";
 
   const lines: string[] = [];
+  if (summary.failoverNotice) lines.push(summary.failoverNotice);
   if (summary.responseText) {
     lines.push(summary.responseText);
     lines.push("");

@@ -24,6 +24,12 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+export class MasterUnavailable extends Error {
+  constructor(readonly reason: "quota_exhausted" | "disconnect", message: string) {
+    super(message);
+  }
+}
+
 export interface SessionCoreOptions {
   store: SessionStore;
   registry: AdapterRegistry;
@@ -56,6 +62,7 @@ export class SessionCore {
   private readonly eventListeners = new Set<(event: SessionEvent) => void>();
   private activeAdapter: AgentAdapter | null = null;
   private activeProvider: ProviderId | null = null;
+  private activeModel: string | null = null;
   private pendingHandoffContext: string | null = null;
   private activeAbort: AbortController | null = null;
 
@@ -142,7 +149,7 @@ export class SessionCore {
    * Reconciles interrupted actions after crash/restart and resumes the current Master
    * session (attempting native session resume only on matching provider + version).
    */
-  async recoverAndResume(): Promise<{
+  async recoverAndResume(startNative = true): Promise<{
     snapshot: SessionSnapshot;
     interruptedExecutions: number;
     resumedNative: boolean;
@@ -151,7 +158,7 @@ export class SessionCore {
     const snap = this.getSnapshot();
     let resumedNative = false;
 
-    if (snap.masterProvider) {
+    if (startNative && snap.masterProvider) {
       const adapter = this.registry.get(snap.masterProvider);
       if (adapter) {
         const probe = await adapter.probe();
@@ -180,11 +187,11 @@ export class SessionCore {
     snap: SessionSnapshot,
     probe: ProbeResult,
   ): Promise<boolean> {
-    if (this.activeAdapter === adapter && this.activeProvider === adapter.provider) {
+    if (this.activeAdapter === adapter && this.activeProvider === adapter.provider && this.activeModel === snap.masterModel) {
       return false;
     }
 
-    if (this.activeAdapter && this.activeAdapter !== adapter) {
+    if (this.activeAdapter) {
       await this.activeAdapter.close();
       this.activeAdapter = null;
       this.activeProvider = null;
@@ -218,6 +225,7 @@ export class SessionCore {
 
     this.activeAdapter = adapter;
     this.activeProvider = adapter.provider;
+    this.activeModel = snap.masterModel;
     return handle.resumed;
   }
 
@@ -298,6 +306,19 @@ export class SessionCore {
     // Build filtered handoff context before incrementing epoch
     const handoff = this.buildFilteredHandoffContext(snap, params.provider);
 
+    // Confirm that the target session can actually start before transferring authority.
+    let resumedNative: boolean;
+    try {
+      resumedNative = await this.ensureAdapterStarted(adapter, {
+        ...snap, masterProvider: params.provider, masterModel: params.model ?? null,
+      }, probe);
+    } catch (error) {
+      await adapter.close().catch(() => {});
+      const reason = (error as Error).message;
+      this.emitEvent("master.switch_rejected", "core", { targetProvider: params.provider, reason });
+      return { ok: false, snapshot: this.getSnapshot(), reason };
+    }
+
     // Atomic epoch increment in SQLite
     const switched = this.store.switchMasterAtomic({
       sessionId: this.sessionId,
@@ -320,8 +341,7 @@ export class SessionCore {
       listener(switched.event);
     }
 
-    const updatedSnap = this.getSnapshot();
-    const resumedNative = await this.ensureAdapterStarted(adapter, updatedSnap, probe);
+    this.store.updateSessionStatus(this.sessionId, "active", null);
     this.pendingHandoffContext = handoff.text;
 
     return {
@@ -351,8 +371,16 @@ export class SessionCore {
       throw new Error(`Adapter '${snap.masterProvider}' is not registered.`);
     }
 
-    const probe = await adapter.probe();
+    if (snap.status !== "active") throw new Error("Session paused. Select an authorized Master with /model.");
     const policy = this.buildPolicy(snap);
+    const sharing = policy.authorize({
+      actorId: "user", kind: "data_share", provider: snap.masterProvider,
+      dataTag: "workspace", masterEpoch: snap.masterEpoch,
+    });
+    if (sharing.decision !== "allow") throw new Error(sharing.reason);
+    const probe = await adapter.probe();
+    if (!probe.available) throw new MasterUnavailable("disconnect", "Master unavailable");
+    if (probe.usage.remainingPercent === 0) throw new MasterUnavailable("quota_exhausted", "Master quota exhausted");
     const check = policy.checkMasterSwitchEligibility({
       provider: snap.masterProvider,
       capabilities: probe.capabilities,
@@ -610,6 +638,12 @@ export class SessionCore {
       }
     }
 
+    if (abort.signal.aborted) result.status = "cancelled";
+    if (result.failureReason && this.activeAdapter === adapter) {
+      this.activeAdapter = null;
+      this.activeProvider = null;
+      await adapter.close();
+    }
     const finalStatus =
       pendingApprovals.length > 0 && result.status === "completed"
         ? "waiting_approval"
@@ -628,6 +662,7 @@ export class SessionCore {
       pendingApprovals,
       testsRun,
       durationMs: Date.now() - startTime,
+      ...(result.failureReason ? { failureReason: result.failureReason } : {}),
     };
 
     this.store.finishTurn(turn.id, finalStatus, summary);

@@ -22,16 +22,18 @@ async function main(): Promise<void> {
     }
   }
 
-  const cli = new KynroCli({ projectRoot });
+  const cli = new KynroCli({ projectRoot, detachedWorker: true });
   const sub = positional[0];
 
   if (!sub) {
-    await cli.runRepl();
+    await cli.runRepl(sessionId, provider);
     return;
   }
 
   try {
-    await cli.openSession(sessionId, provider);
+    if (!["help", "--help", "-h", "sessions", "resume"].includes(sub)) {
+      await cli.openSession(sessionId, provider);
+    }
     let command: string;
     switch (sub) {
       case "help":
@@ -66,6 +68,7 @@ async function main(): Promise<void> {
     }
 
     const res = await cli.executeInput(command);
+    if (/^\[(ERR|FAILED)\]/m.test(res.output)) process.exitCode = 1;
     if (res.output) {
       process.stdout.write(`${res.output}\n`);
     }

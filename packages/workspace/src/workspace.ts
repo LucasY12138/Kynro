@@ -110,7 +110,7 @@ function normalizeRelPath(projectRoot: string, rawPath: string): { ok: true; rel
   // Reject any symlink along the target path or existing parent escaping root
   let check = candidate;
   const parts: string[] = [];
-  while (!existsSync(check)) {
+  while (!lstatSync(check, { throwIfNoEntry: false })) {
     const parent = dirname(check);
     if (parent === check) break;
     parts.unshift(check.slice(parent.length + 1));
@@ -118,7 +118,7 @@ function normalizeRelPath(projectRoot: string, rawPath: string): { ok: true; rel
   }
 
   try {
-    const st = existsSync(candidate) ? lstatSync(candidate) : null;
+    const st = lstatSync(candidate, { throwIfNoEntry: false });
     if (st?.isSymbolicLink()) {
       const targetReal = realpathSync(candidate);
       const relTarget = relative(rootReal, targetReal);
@@ -296,7 +296,7 @@ export class WorkspaceManager {
     const wt = this.activeWorktrees.get(agentId);
     if (!wt) throw new Error(`No worktree found for agent '${agentId}'`);
 
-    const statusRes = runGit(wt.path, ["status", "--porcelain=v1", "-uall"]);
+    const statusRes = runGit(wt.path, ["status", "--porcelain=v1", "-z", "--no-renames", "-uall"]);
     if (!statusRes.ok) throw new Error(`git status failed: ${statusRes.stderr}`);
 
     const diffRes = runGit(wt.path, ["diff", wt.baseCommit]);
@@ -304,18 +304,16 @@ export class WorkspaceManager {
 
     const changes: FileChange[] = [];
     const lines = statusRes.stdout
-      .split("\n")
-      .map((l) => l.trimEnd())
+      .split("\0")
       .filter((l) => l.length > 0);
 
     for (const line of lines) {
       const code = line.slice(0, 2);
-      const rawFile = line.slice(3).trim();
-      // Handle rename format "old -> new"
-      const file = rawFile.includes(" -> ") ? rawFile.split(" -> ").pop()! : rawFile;
+      const file = line.slice(3);
       if (file.startsWith(".kynro/")) continue;
-
-      const absInWt = join(wt.path, file);
+      const pathCheck = normalizeRelPath(wt.path, file);
+      if (!pathCheck.ok || pathCheck.rel !== file) throw new Error(`Unsafe path: ${file}`);
+      const absInWt = pathCheck.abs;
       const absInRoot = join(this.projectRoot, file);
       const baseHash = hashFileIfExists(absInRoot);
 
@@ -433,7 +431,9 @@ export class WorkspaceManager {
     const stagingWt = this.createWorktree(stagingId);
     try {
       for (const ch of combinedChanges) {
-        const abs = join(stagingWt.path, ch.path);
+        const check = normalizeRelPath(stagingWt.path, ch.path);
+        if (!check.ok || check.rel !== ch.path) throw new Error(`Unsafe staging path: ${ch.path}`);
+        const abs = check.abs;
         if (ch.kind === "delete") {
           if (existsSync(abs)) unlinkSync(abs);
         } else {
@@ -487,11 +487,18 @@ export class WorkspaceManager {
       conflictPaths: [],
     };
 
+    if (baseline.isGitRepo) {
+      const current = this.captureBaseline([]);
+      if (current.headCommit !== baseline.headCommit || current.stagedDiffHash !== baseline.stagedDiffHash) {
+        journal.conflictPaths.push(...changes.map(change => change.path));
+      }
+    }
+
     // Phase A: Pre-flight check every single target path BEFORE writing anything!
     const validated: Array<{ entry: ApplyJournalEntry; abs: string }> = [];
     for (const entry of journal.entries) {
       const check = normalizeRelPath(this.projectRoot, entry.path);
-      if (!check.ok) {
+      if (!check.ok || check.rel !== entry.path) {
         entry.status = "conflict";
         journal.conflictPaths.push(entry.path);
         continue;
@@ -571,7 +578,7 @@ export class WorkspaceManager {
 
     for (const entry of journal.entries) {
       const check = normalizeRelPath(this.projectRoot, entry.path);
-      if (!check.ok) {
+      if (!check.ok || check.rel !== entry.path) {
         entry.status = "conflict";
         conflictPaths.push(entry.path);
         break;

@@ -1,5 +1,6 @@
+import { TeamExecution } from "./team-execution.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -21,6 +22,7 @@ import { createDefaultRegistry, type AdapterRegistry } from "@kynro/adapters";
 import {
   CommsAndReviewEngine,
   FailoverManager,
+  MasterUnavailable,
   SessionCore,
   TeamPlanner,
   type FailoverReason,
@@ -50,6 +52,8 @@ export class SessionWorker {
   readonly core: SessionCore;
   readonly planner: TeamPlanner;
   readonly comms: CommsAndReviewEngine;
+  private readonly registry: AdapterRegistry;
+  private readonly team: TeamExecution;
   readonly failover: FailoverManager;
   readonly sessionId: string;
   private readonly server: Server;
@@ -57,6 +61,7 @@ export class SessionWorker {
   private readonly sockets = new Set<Socket>();
   private activeController: { id: string; socket: Socket } | null = null;
   private stopped = false;
+  private readonly inFlight = new Set<Promise<void>>();
   private unsubscribeCore: (() => void) | null = null;
   private backgroundExpiryTimer: NodeJS.Timeout | null = null;
 
@@ -77,12 +82,13 @@ export class SessionWorker {
         projectRoot: opts.projectRoot,
         masterProvider: opts.masterProvider ?? "codex",
         masterModel: opts.masterModel ?? null,
-        allowedProviders: opts.allowedProviders ?? ["codex", "agy"],
+        ...(opts.allowedProviders ? { allowedProviders: opts.allowedProviders } : {}),
       });
     }
     this.sessionId = snap.sessionId;
 
     const registry = opts.registry ?? createDefaultRegistry(opts.projectRoot);
+    this.registry = registry;
     this.workspace = new WorkspaceManager(opts.projectRoot);
     this.core = new SessionCore({
       store: this.store,
@@ -100,6 +106,7 @@ export class SessionWorker {
       store: this.store,
       sessionId: this.sessionId,
     });
+    this.team = new TeamExecution(this.sessionId, this.store, registry, this.planner, this.workspace, this.comms);
     this.failover = new FailoverManager({
       store: this.store,
       core: this.core,
@@ -116,17 +123,12 @@ export class SessionWorker {
   }
 
   async start(): Promise<void> {
-    await this.core.recoverAndResume();
-
     const sockDir = dirname(this.socketPath);
     mkdirSync(sockDir, { recursive: true, mode: 0o700 });
     try {
       chmodSync(sockDir, 0o700);
     } catch {
       // ignore on platforms without POSIX chmod
-    }
-    if (existsSync(this.socketPath)) {
-      unlinkSync(this.socketPath);
     }
 
     await new Promise<void>((resolve, reject) => {
@@ -141,6 +143,14 @@ export class SessionWorker {
         resolve();
       });
     });
+    // Defer native login and session startup until a turn actually needs it.
+    await this.core.recoverAndResume(false);
+    for (const task of this.planner.listTasks()) {
+      if (task.status === "running") this.store.updateTask(task.id, { status: "paused" }, this.sessionId);
+    }
+    if (this.core.getSnapshot().mode === "background") {
+      if (!(await this.checkBackgroundExpiry())) this.armBackgroundWatchdog();
+    }
   }
 
   private pushEvent(event: SessionEvent): void {
@@ -171,7 +181,10 @@ export class SessionWorker {
 
     const rl = createInterface({ input: socket });
     rl.on("line", (line) => {
-      void this.handleLine(socket, line);
+      if (this.stopped) return;
+      const pending = this.handleLine(socket, line);
+      this.inFlight.add(pending);
+      void pending.finally(() => this.inFlight.delete(pending));
     });
 
     socket.on("close", () => {
@@ -210,6 +223,7 @@ export class SessionWorker {
       clearInterval(this.backgroundExpiryTimer);
       this.backgroundExpiryTimer = null;
     }
+    if (this.stopOnForegroundDisconnect && !this.activeController) setImmediate(() => void this.stop());
     return true;
   }
 
@@ -282,7 +296,7 @@ export class SessionWorker {
     // Single active controller enforcement for non-ping/non-snapshot calls
     if (
       this.activeController &&
-      this.activeController.id !== req.controllerId &&
+      (this.activeController.id !== req.controllerId || this.activeController.socket !== socket) &&
       req.method !== "ping" &&
       req.method !== "snapshot"
     ) {
@@ -339,6 +353,9 @@ export class SessionWorker {
         if (this.activeController?.id === req.controllerId) {
           this.activeController = null;
         }
+        if (this.stopOnForegroundDisconnect && this.core.getSnapshot().mode === "foreground") {
+          setImmediate(() => void this.stop());
+        }
         return { detached: true };
       }
 
@@ -367,7 +384,26 @@ export class SessionWorker {
         const prompt = String(params.prompt ?? "");
         const expectedEpoch =
           typeof params.expectedEpoch === "number" ? params.expectedEpoch : undefined;
-        return this.core.runTurn(prompt, expectedEpoch);
+        const epoch = this.core.getSnapshot().masterEpoch;
+        const healthCheck = async (provider: ProviderId) => {
+          const probe = await this.registry.get(provider)?.probe().catch(() => undefined);
+          return Boolean(probe?.available && probe.usage.remainingPercent !== 0);
+        };
+        try {
+          const summary = await this.core.runTurn(prompt, expectedEpoch);
+          if (this.stopped || summary.status !== "failed" || !summary.failureReason || this.core.getSnapshot().masterEpoch !== epoch) {
+            return summary;
+          }
+          // A started turn might have side effects. Transfer authority without replaying it.
+          const outcome = await this.failover.handleFailure({ reason: summary.failureReason, healthCheck });
+          return { ...summary, failoverNotice: [outcome.reason, outcome.recoveryHint].filter(Boolean).join(" ") };
+        } catch (error) {
+          if (this.stopped || !(error instanceof MasterUnavailable) || this.core.getSnapshot().masterEpoch !== epoch) throw error;
+          const outcome = await this.failover.handleFailure({ reason: error.reason, healthCheck });
+          if (outcome.paused) throw new Error(`${outcome.reason} ${outcome.recoveryHint}`);
+          const summary = await this.core.runTurn(prompt, outcome.newEpoch);
+          return { ...summary, failoverNotice: outcome.reason };
+        }
       }
 
       case "turn.cancel": {
@@ -422,6 +458,7 @@ export class SessionWorker {
       }
 
       case "plan.create": {
+        if (typeof params.goal === "string") return this.team.plan(params.goal);
         const tasks = Array.isArray(params.tasks) ? (params.tasks as ProposedTask[]) : [];
         return this.planner.proposeAndValidatePlan(tasks);
       }
@@ -439,7 +476,7 @@ export class SessionWorker {
         const from = String(params.from ?? "user");
         const to = String(params.to ?? "");
         const body = String(params.body ?? "");
-        return this.comms.sendMessage({
+        return this.team.send({
           from,
           recipients: [to],
           body,
@@ -456,7 +493,7 @@ export class SessionWorker {
         const recipients = Array.isArray(params.recipients)
           ? (params.recipients as string[])
           : members.map((m) => m.instanceId);
-        return this.comms.sendMessage({
+        return this.team.send({
           from,
           recipients,
           body,
@@ -468,38 +505,27 @@ export class SessionWorker {
         const topic = String(params.topic ?? "");
         const maxRounds = typeof params.maxRounds === "number" ? params.maxRounds : 2;
         const members = this.planner.listMembers();
-        const participants =
-          members.length > 0
-            ? members.map((m) => m.instanceId)
-            : [this.core.getSnapshot().masterProvider ?? "master"];
+        if (!members.length) throw new Error("Use /dev to initialize a team first");
+        const participants = members.map(m => m.instanceId);
         return this.comms.runBoundedDiscussion({
           topic,
           participants,
           maxRounds,
-          respond: async (p, round) => `[${p} round ${round}] Position on: ${topic}`,
+          respond: (participant, round, history) => this.team.ask(participant, JSON.stringify({
+            topic, round, history: history.map(({ from, body }) => ({ from, body })),
+          })),
         });
       }
 
-      case "review.run": {
-        const taskId = String(params.taskId ?? "");
-        const reviewerInstanceId = String(params.reviewerInstanceId ?? "");
-        const reviewedDiffHash = String(params.reviewedDiffHash ?? "");
-        const verdict = String(params.verdict ?? "approved") as
-          | "approved"
-          | "changes_requested"
-          | "rejected";
-        const comments = String(params.comments ?? "");
-        return this.comms.verifyCrossReview({
-          taskId,
-          reviewerInstanceId,
-          reviewedDiffHash,
-          verdict,
-          comments,
-        });
-      }
+      case "task.run":
+        if (params.taskId === "--ready") return this.team.runReady();
+        return this.team.run(String(params.taskId ?? ""), Array.isArray(params.paths) ? params.paths.map(String) : []);
+
+      case "review.run":
+        return this.team.review(String(params.taskId ?? ""), String(params.reviewerInstanceId ?? ""));
 
       case "background.enable": {
-        const confirmed = Boolean(params.confirmed);
+        const confirmed = params.confirmed === true;
         if (!confirmed) {
           throw new Error(
             "Explicit user confirmation (--confirm) is required to enable background mode.",
@@ -540,6 +566,10 @@ export class SessionWorker {
     }
   }
 
+  get hasController(): boolean {
+    return this.activeController !== null;
+  }
+
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
@@ -554,19 +584,15 @@ export class SessionWorker {
       sock.destroy();
     }
     this.sockets.clear();
+    this.store.setBackgroundConsent(this.sessionId, null);
+    await this.team.stop();
     await this.core.stop();
+    await Promise.allSettled(this.inFlight);
     this.workspace.cleanupAll();
     if (this.server.listening) {
       await new Promise<void>((resolve) => {
         this.server.close(() => resolve());
       });
-    }
-    if (existsSync(this.socketPath)) {
-      try {
-        rmSync(this.socketPath, { force: true });
-      } catch {
-        // ignore
-      }
     }
     this.store.close();
   }

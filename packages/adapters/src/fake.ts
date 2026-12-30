@@ -48,6 +48,10 @@ export class FakeAdapter implements AgentAdapter {
     this.opts = opts;
   }
 
+  createInstance(): FakeAdapter {
+    return new FakeAdapter(this.opts);
+  }
+
   private buildCaps(): ProviderCapabilities {
     const base = evaluateCapabilities({
       provider: this.provider === "codex" || this.provider === "agy" || this.provider === "claude"

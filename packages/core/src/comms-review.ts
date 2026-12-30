@@ -24,6 +24,7 @@ export interface SendMessageResult {
   deduplicated: boolean;
   message?: AgentMessage;
   receipts: MessageReceipt[];
+  replies?: Array<{ from: string; body: string }>;
   reason?: string;
 }
 
@@ -78,6 +79,7 @@ export class CommsAndReviewEngine {
     classification?: DataClassification;
     dataTag?: string;
     dedupeKey?: string;
+    transport?: DeliveryTransport;
   }): Promise<SendMessageResult> {
     const snap = this.store.getSessionSnapshot(this.sessionId);
     if (!snap) throw new Error(`Session not found: ${this.sessionId}`);
@@ -163,9 +165,10 @@ export class CommsAndReviewEngine {
       kind: enqueued.message.kind,
     });
 
-    if (this.transport) {
+    const transport = params.transport ?? this.transport;
+    if (transport) {
       for (const receiver of authorizedRecipients) {
-        const res = await this.transport.deliver(receiver, enqueued.message);
+        const res = await transport.deliver(receiver, enqueued.message);
         if (res.delivered) {
           this.store.updateReceiptStrict(enqueued.message.id, receiver, "delivered");
           this.store.appendEvent(this.sessionId, "message.delivered", receiver, {
@@ -282,7 +285,10 @@ export class CommsAndReviewEngine {
     const task = tasks.find((t) => t.id === params.taskId);
     if (!task) return { ok: false, reason: `Task '${params.taskId}' not found.` };
 
-    if (!params.diffHash || params.diffHash.trim().length === 0) {
+    if (task.ownerInstanceId && task.ownerInstanceId !== params.authorInstanceId) {
+      return { ok: false, reason: "Evidence must come from the assigned author." };
+    }
+    if (!params.diffText.trim() || !params.diffHash || params.diffHash.trim().length === 0) {
       return { ok: false, reason: "Missing diff hash; self-reported completion without diff is rejected." };
     }
     if (params.testCommands.length === 0) {
@@ -317,7 +323,7 @@ export class CommsAndReviewEngine {
     this.store.updateTask(params.taskId, {
       status: params.testsPassed ? "reported" : "failed",
       evidence,
-    });
+    }, this.sessionId);
 
     this.store.appendEvent(this.sessionId, "task.completed", params.authorInstanceId, {
       taskId: params.taskId,
@@ -349,6 +355,7 @@ export class CommsAndReviewEngine {
     reviewedDiffHash: string;
     verdict: "approved" | "changes_requested" | "rejected";
     comments: string;
+    apply?: () => void;
     maxRounds?: number;
   }): { ok: boolean; verified: boolean; review?: ReviewRecord; reason?: string } {
     const maxRounds = params.maxRounds ?? 2;
@@ -383,7 +390,7 @@ export class CommsAndReviewEngine {
 
     const nextRound = task.reviewRound + 1;
     if (nextRound > maxRounds) {
-      this.store.updateTask(task.id, { status: "paused" });
+      this.store.updateTask(task.id, { status: "paused" }, this.sessionId);
       return {
         ok: false,
         verified: false,
@@ -402,10 +409,15 @@ export class CommsAndReviewEngine {
     this.store.completeReview(review.id, params.verdict, params.comments);
 
     const verified = params.verdict === "approved";
+    if (verified && params.apply) {
+      // Keep downstream tasks blocked if the process stops during application.
+      this.store.updateTask(task.id, { status: "paused", reviewRound: nextRound }, this.sessionId);
+      params.apply();
+    }
     this.store.updateTask(task.id, {
       status: verified ? "verified" : "in_review",
       reviewRound: nextRound,
-    });
+    }, this.sessionId);
 
     this.store.appendEvent(
       this.sessionId,

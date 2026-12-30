@@ -59,12 +59,14 @@ export type AdapterEvent =
 export interface AdapterTurnResult {
   status: "completed" | "cancelled" | "failed" | "waiting_approval";
   responseText: string;
+  failureReason?: "quota_exhausted" | "timeout" | "disconnect";
   pendingApprovalIds?: string[];
   error?: string;
 }
 
 export interface AgentAdapter {
   readonly provider: ProviderId;
+  createInstance?(): AgentAdapter;
   probe(): Promise<ProbeResult>;
   capabilities(): ProviderCapabilities;
   start(opts: AdapterStartOptions): Promise<AdapterSessionHandle>;

@@ -146,7 +146,8 @@ export class ClaudeAdapter implements AgentAdapter {
 
   async start(opts: AdapterStartOptions): Promise<AdapterSessionHandle> {
     if (!this.cachedVersion) this.detectVersion(opts.cwd);
-    const ch = spawnJsonRpcChannel(this.binary, CLAUDE_ARGS, {
+    const args = opts.model ? [...CLAUDE_ARGS, "--model", opts.model] : CLAUDE_ARGS;
+    const ch = spawnJsonRpcChannel(this.binary, args, {
       cwd: opts.cwd,
       protocol: "claude_control",
     });
@@ -177,9 +178,13 @@ export class ClaudeAdapter implements AgentAdapter {
     let responseText = "";
     return new Promise<AdapterTurnResult>((resolve) => {
       let settled = false;
+      const removeCloseListener = this.channel!.onClose(() => {
+        finish({ status: "failed", responseText, failureReason: "disconnect", error: "Agent process exited" });
+      });
       const finish = (res: AdapterTurnResult) => {
         if (settled) return;
         settled = true;
+        removeCloseListener();
         clearTimeout(timer);
         unsub();
         resolve(res);
@@ -207,7 +212,7 @@ export class ClaudeAdapter implements AgentAdapter {
       });
 
       const timer = setTimeout(() => {
-        finish({ status: "failed", responseText: responseText.trim(), error: "Claude turn timed out" });
+        finish({ status: "failed", responseText: responseText.trim(), failureReason: "timeout", error: "Claude turn timed out" });
       }, 120000);
 
       this.channel!.send({

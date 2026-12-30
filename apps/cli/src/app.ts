@@ -1,4 +1,6 @@
-import { mkdirSync } from "node:fs";
+import { fork } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -30,7 +32,7 @@ import type {
   SwitchMasterResult,
   TeamMemberSpec,
 } from "@kynro/core";
-import { defaultWorkerSocketPath, SessionWorker, WorkerClient } from "@kynro/worker";
+import { defaultWorkerSocketPath, SessionWorker, WorkerClient, type SessionWorkerOptions } from "@kynro/worker";
 import {
   renderApprovalCard,
   renderDoctor,
@@ -52,6 +54,7 @@ export interface KynroCliOptions {
   initialProvider?: ProviderId;
   allowedProviders?: ProviderId[];
   registry?: AdapterRegistry;
+  detachedWorker?: boolean;
   columns?: number;
   write?: (text: string) => void;
 }
@@ -61,21 +64,23 @@ export class KynroCli {
   private readonly dbPath: string;
   private readonly runtimeDir: string;
   private readonly registry: AdapterRegistry;
-  private readonly allowedProviders: ProviderId[];
+  private readonly allowedProviders?: ProviderId[];
   private readonly columns: number;
   private readonly writeFn: (text: string) => void;
 
+  private readonly detached: boolean;
   private worker: SessionWorker | null = null;
   private client: WorkerClient | null = null;
   private lastSeq = 0;
 
   constructor(opts: KynroCliOptions) {
-    this.projectRoot = resolve(opts.projectRoot);
+    this.projectRoot = realpathSync(resolve(opts.projectRoot));
     this.dbPath = opts.dbPath ?? join(this.projectRoot, ".kynro", "kynro.db");
     const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
     this.runtimeDir = opts.runtimeDir ?? join(tmpdir(), `kynro-run-${uid}`);
+    this.detached = opts.detachedWorker === true && !opts.registry;
     this.registry = opts.registry ?? createDefaultRegistry(this.projectRoot);
-    this.allowedProviders = opts.allowedProviders ?? ["codex", "agy"];
+    this.allowedProviders = opts.allowedProviders;
     this.columns = opts.columns ?? (process.stdout.columns || 80);
     this.writeFn = opts.write ?? ((text) => process.stdout.write(`${text}\n`));
   }
@@ -88,34 +93,70 @@ export class KynroCli {
     await this.close();
     mkdirSync(this.runtimeDir, { recursive: true, mode: 0o700 });
 
-    const socketPath = defaultWorkerSocketPath(
-      this.runtimeDir,
-      sessionId ?? `sess-${process.pid}-${Date.now()}`,
-    );
-
-    const worker = new SessionWorker({
-      dbPath: this.dbPath,
-      socketPath,
-      projectRoot: this.projectRoot,
-      ...(sessionId ? { sessionId } : {}),
-      masterProvider: initialProvider ?? this.allowedProviders[0] ?? "codex",
+    const id = sessionId ?? `sess_${randomUUID().slice(0, 8)}`;
+    const name = createHash("sha256").update(JSON.stringify([this.dbPath, id])).digest("hex").slice(0, 24);
+    const socketPath = defaultWorkerSocketPath(this.runtimeDir, name);
+    const options = {
+      dbPath: this.dbPath, socketPath, projectRoot: this.projectRoot, sessionId: id,
+      masterProvider: initialProvider ?? this.allowedProviders?.[0] ?? "codex",
       allowedProviders: this.allowedProviders,
-      registry: this.registry,
-    });
+    };
+    if (sessionId) {
+      const store = new SessionStore({ dbPath: this.dbPath });
+      try {
+        if (!store.getSessionSnapshot(id)) throw new Error(`Unknown session: ${id}`);
+      } finally {
+        store.close();
+      }
+    }
+    if (this.detached) return this.connectDaemon(options);
+
+    const worker = new SessionWorker({ ...options, registry: this.registry });
     await worker.start();
-
-    const client = new WorkerClient({
-      socketPath: worker.socketPath,
-      token: worker.token,
-    });
-    client.onEvent((evt) => this.handleWorkerEvent(evt));
-
-    const attached = await client.call<{ snapshot: SessionSnapshot; events: SessionEvent[] }>(
-      "attach",
-      { fromSeq: 0 },
-    );
-
     this.worker = worker;
+    return this.attach(new WorkerClient({ socketPath, token: worker.token }));
+  }
+
+  private async connectDaemon(options: SessionWorkerOptions): Promise<SessionSnapshot> {
+    const { socketPath } = options;
+    const tokenFile = socketPath + ".token";
+    if (existsSync(tokenFile)) {
+      const client = new WorkerClient({ socketPath, token: readFileSync(tokenFile, "utf8") });
+      try {
+        return await this.attach(client);
+      } catch (error) {
+        client.close();
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ECONNREFUSED") throw error;
+        rmSync(tokenFile, { force: true });
+        rmSync(socketPath, { force: true });
+      }
+    }
+    const child = fork(new URL("./daemon.js", import.meta.url), [], {
+      detached: true, stdio: "ignore", execArgv: [],
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", () => reject(new Error("Worker exited before startup")));
+        child.once("message", (reply: { ready?: boolean; error?: string }) => {
+          if (reply.ready) resolve();
+          else reject(new Error(reply.error ?? "Worker startup failed"));
+        });
+        child.send(options);
+      });
+      return await this.attach(new WorkerClient({ socketPath, token: readFileSync(tokenFile, "utf8") }));
+    } finally {
+      if (child.connected) child.disconnect();
+      child.unref();
+    }
+  }
+
+  private async attach(client: WorkerClient): Promise<SessionSnapshot> {
+    client.onEvent((evt) => this.handleWorkerEvent(evt));
+    const attached = await client.call<{ snapshot: SessionSnapshot; events: SessionEvent[] }>(
+      "attach", { fromSeq: 0 },
+    );
     this.client = client;
     this.lastSeq = attached.snapshot.lastSeq;
     return attached.snapshot;
@@ -126,6 +167,13 @@ export class KynroCli {
       this.lastSeq = event.seq;
     }
     if (event.type === "approval.requested") {
+      if (!this.worker && this.client) {
+        void this.client.call<SessionSnapshot>("snapshot").then((snapshot) => {
+          const approval = snapshot.pendingApprovals.find(a => a.id === event.payload.approvalId);
+          if (approval) this.emit(renderApprovalCard(approval));
+        }).catch(() => {});
+        return;
+      }
       const snap = this.worker?.core.getSnapshot();
       const apprId = String(event.payload.approvalId ?? "");
       const appr = snap?.pendingApprovals.find((a) => a.id === apprId);
@@ -141,17 +189,26 @@ export class KynroCli {
 
   async executeInput(rawInput: string): Promise<{ output: string; shouldExit?: boolean }> {
     const parsed = parseCliInput(rawInput);
-    if (!this.client) {
-      await this.openSession();
+    if (parsed.kind === "help") return { output: renderHelp() };
+    if (parsed.kind === "resume") {
+      if (parsed.sessionId) {
+        const snap = await this.openSession(parsed.sessionId);
+        return { output: `[OK] Resumed session ${snap.sessionId}\n${renderHeader(snap, this.columns)}` };
+      }
+      if (!existsSync(this.dbPath)) return { output: renderSessionsList([]) };
+      const store = new SessionStore({ dbPath: this.dbPath });
+      try {
+        return { output: renderSessionsList(store.listSessions(20)) };
+      } finally {
+        store.close();
+      }
     }
+    if (!this.client) await this.openSession();
     const client = this.client!;
 
     switch (parsed.kind) {
-      case "help":
-        return { output: renderHelp() };
-
       case "quit":
-        return { output: "Detaching and closing session.", shouldExit: true };
+        return { output: "Detached from session.", shouldExit: true };
 
       case "doctor": {
         const probes = await client.call<ProbeResult[]>("doctor");
@@ -308,7 +365,10 @@ export class KynroCli {
                   claimedPaths: [],
                 },
               ];
-        const res = await client.call<PlanValidationResult>("plan.create", { tasks });
+        const goal = parsed.args.slice(1).join(" ");
+        if (template === "--auto" && !goal) return { output: "[ERR] Usage: /plan --auto <goal>" };
+        const res = await client.call<PlanValidationResult>("plan.create",
+          template === "--auto" ? { goal } : { tasks }, 300000);
         if (!res.ok) {
           return { output: `[ERR] Plan rejected: ${res.reason ?? "invalid DAG"}` };
         }
@@ -344,10 +404,14 @@ export class KynroCli {
           from: "user",
           to: parsed.to,
           body: parsed.message,
-        });
+        }, 900000);
         if (!res.ok) return { output: `[ERR] Message blocked: ${res.reason}` };
         return {
-          output: `[OK] Message ${res.message?.id} sent -> ${renderReceipts(res.receipts)}`,
+          output: [
+            `[OK] Message ${res.message?.id} -> ${renderReceipts(res.receipts)}`,
+            ...(res.replies ?? []).map(reply => `[${reply.from}] ${reply.body}`),
+            ...(res.reason ? [res.reason] : []),
+          ].join("\n"),
         };
       }
 
@@ -358,10 +422,14 @@ export class KynroCli {
         const res = await client.call<SendMessageResult>("message.broadcast", {
           from: "user",
           body: parsed.message,
-        });
+        }, 900000);
         if (!res.ok) return { output: `[ERR] Broadcast failed: ${res.reason}` };
         return {
-          output: `[OK] Broadcast ${res.message?.id} -> ${renderReceipts(res.receipts)}`,
+          output: [
+            `[OK] Broadcast ${res.message?.id} -> ${renderReceipts(res.receipts)}`,
+            ...(res.replies ?? []).map(reply => `[${reply.from}] ${reply.body}`),
+            ...(res.reason ? [res.reason] : []),
+          ].join("\n"),
         };
       }
 
@@ -372,7 +440,7 @@ export class KynroCli {
         const res = await client.call<DiscussResult>("message.discuss", {
           topic: parsed.topic,
           maxRounds: 2,
-        });
+        }, 900000);
         return {
           output: [
             `[OK] Discussion ${res.threadId} finished (${res.roundsCompleted} rounds, stop=${res.stoppedReason}):`,
@@ -381,26 +449,26 @@ export class KynroCli {
         };
       }
 
+      case "run": {
+        const [taskId, ...paths] = parsed.args;
+        if (!taskId) return { output: "[ERR] Usage: /run <taskId> [paths...]" };
+        const result = await client.call<{ ok: boolean; output: string }>("task.run", { taskId, paths }, 300000);
+        return { output: `${result.ok ? "[OK]" : "[ERR]"} ${result.output}` };
+      }
+
       case "review": {
         if (!parsed.taskId || !parsed.reviewerId) {
           return { output: "[ERR] Usage: /review <taskId> <reviewerId>" };
         }
-        const tasks = await client.call<TaskNode[]>("tasks.list");
-        const target = tasks.find((t) => t.id === parsed.taskId);
-        const res = await client.call<{ ok: boolean; verified: boolean; reason?: string }>(
+        const res = await client.call<{ ok: boolean; verified: boolean; reason?: string; comments?: string }>(
           "review.run",
-          {
-            taskId: parsed.taskId,
-            reviewerInstanceId: parsed.reviewerId,
-            reviewedDiffHash: target?.evidence?.diffHash ?? "",
-            verdict: "approved",
-            comments: "Cross-review requested via CLI",
-          },
+          { taskId: parsed.taskId, reviewerInstanceId: parsed.reviewerId },
+          300000,
         );
-        if (!res.ok) {
-          return { output: `[ERR] Cross-review rejected: ${res.reason}` };
-        }
-        return { output: `[OK] Cross-review recorded for ${parsed.taskId} (verified=${res.verified})` };
+        if (!res.ok) return { output: `[ERR] Cross-review rejected: ${res.reason}` };
+        return {
+          output: `[OK] Cross-review recorded for ${parsed.taskId} (verified=${res.verified})\n${res.comments ?? ""}`,
+        };
       }
 
       case "background": {
@@ -429,21 +497,6 @@ export class KynroCli {
       case "usage": {
         const readings = await client.call<UsageReading[]>("usage.read");
         return { output: renderUsage(readings) };
-      }
-
-      case "resume": {
-        if (!parsed.sessionId) {
-          const store = new SessionStore({ dbPath: this.dbPath });
-          try {
-            return { output: renderSessionsList(store.listSessions(20)) };
-          } finally {
-            store.close();
-          }
-        }
-        const snap = await this.openSession(parsed.sessionId);
-        return {
-          output: `[OK] Resumed session ${snap.sessionId}\n${renderHeader(snap, this.columns)}`,
-        };
       }
 
       case "approve": {
@@ -481,7 +534,13 @@ export class KynroCli {
       }
 
       case "stop": {
-        await client.call("turn.cancel");
+        if (this.detached) {
+          await client.call("session.stop");
+          client.close();
+          this.client = null;
+        } else {
+          await client.call("turn.cancel");
+        }
         await this.close();
         return { output: "[OK] Stopped active session and cleaned up subprocesses.", shouldExit: true };
       }
@@ -525,7 +584,7 @@ export class KynroCli {
 
       case "prompt": {
         if (!parsed.text) return { output: "" };
-        const summary = await client.call<TurnSummary>("turn.submit", { prompt: parsed.text });
+        const summary = await client.call<TurnSummary>("turn.submit", { prompt: parsed.text }, 300000);
         return { output: renderTurnSummary(summary) };
       }
 
@@ -536,8 +595,8 @@ export class KynroCli {
     }
   }
 
-  async runRepl(): Promise<void> {
-    const snap = await this.openSession();
+  async runRepl(sessionId?: string, provider?: ProviderId): Promise<void> {
+    const snap = await this.openSession(sessionId, provider);
     this.emit(renderHeader(snap, this.columns));
     this.emit("Type /help for commands, or enter a coding request.");
 
@@ -547,46 +606,43 @@ export class KynroCli {
       prompt: "kynro> ",
     });
 
-    const shutdown = async () => {
+    let closed = false;
+    rl.once("close", () => { closed = true; });
+    const shutdown = () => {
+      rl.close();
+      void this.close();
+    };
+    const signals = ["SIGINT", "SIGHUP", "SIGTERM"] as const;
+    for (const signal of signals) process.once(signal, shutdown);
+    try {
+      if (process.stdin.isTTY) rl.prompt();
+      for await (const line of rl) {
+        try {
+          const res = await this.executeInput(line.trim());
+          if (res.output) this.emit(res.output);
+          if (res.shouldExit) break;
+        } catch (err) {
+          this.emit(`[ERR] ${(err as Error).message}`);
+        }
+        if (process.stdin.isTTY && !closed) rl.prompt();
+      }
+    } finally {
+      for (const signal of signals) process.off(signal, shutdown);
       rl.close();
       await this.close();
-    };
-    process.once("SIGINT", () => {
-      void shutdown();
-    });
-    process.once("SIGTERM", () => {
-      void shutdown();
-    });
-
-    rl.prompt();
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        rl.prompt();
-        continue;
-      }
-      try {
-        const res = await this.executeInput(trimmed);
-        if (res.output) this.emit(res.output);
-        if (res.shouldExit) break;
-      } catch (err) {
-        this.emit(`[ERR] ${(err as Error).message}`);
-      }
-      rl.prompt();
     }
-
-    await shutdown();
   }
 
   async close(): Promise<void> {
     if (this.client) {
+      const client = this.client;
+      this.client = null;
       try {
-        await this.client.call("detach", undefined, 2000);
+        await client.call("detach", undefined, 2000);
       } catch {
         // ignore
       }
-      this.client.close();
-      this.client = null;
+      client.close();
     }
     if (this.worker) {
       await this.worker.stop();

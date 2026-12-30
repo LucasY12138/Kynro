@@ -113,7 +113,18 @@ export class FailoverManager {
         continue;
       }
 
-      const probe = await adapter.probe();
+      const sharing = policy.authorize({
+        kind: "data_share", actorId: "failover", provider: candidate, masterEpoch: snap.masterEpoch, dataTag: "workspace",
+      });
+      if (sharing.decision !== "allow" || (snap.backgroundConsent && !snap.backgroundConsent.allowedProviders.includes(candidate))) {
+        skippedCandidates.push({ provider: candidate, reason: "Outside authorized sharing or background scope" });
+        continue;
+      }
+      const probe = await adapter.probe().catch(() => null);
+      if (!probe?.available) {
+        skippedCandidates.push({ provider: candidate, reason: "Provider unavailable" });
+        continue;
+      }
       const eligibility = policy.checkMasterSwitchEligibility({
         provider: candidate,
         capabilities: probe.capabilities,

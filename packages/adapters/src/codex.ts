@@ -195,7 +195,10 @@ export class CodexAdapter implements AgentAdapter {
     if (!this.cachedVersion) this.detectVersion(opts.cwd);
     const ch = await this.ensureChannel(opts.cwd);
     try {
-      await ch.request("thread/resume", { threadId: nativeSessionRef }, 20000);
+      await ch.request("thread/resume", {
+        threadId: nativeSessionRef, cwd: opts.cwd, model: opts.model ?? null,
+        sandbox: opts.readOnly ? "read-only" : "workspace-write", approvalPolicy: "never",
+      }, 20000);
       this.threadId = nativeSessionRef;
       return {
         provider: "codex",
@@ -227,9 +230,13 @@ export class CodexAdapter implements AgentAdapter {
 
     return new Promise<AdapterTurnResult>((resolve, reject) => {
       let settled = false;
+      const removeCloseListener = this.channel!.onClose(() => {
+        finish({ status: "failed", responseText, failureReason: "disconnect", error: "Agent process exited" });
+      });
       const finish = (res: AdapterTurnResult) => {
         if (settled) return;
         settled = true;
+        removeCloseListener();
         clearTimeout(timeout);
         unsubscribe();
         this.activeTurnId = null;
@@ -258,11 +265,17 @@ export class CodexAdapter implements AgentAdapter {
           }
         }
         if (msg.method === "turn/completed") {
-          const turn = params.turn as { status?: string } | undefined;
+          const turn = params.turn as {
+            status?: string;
+            error?: { message?: string; codexErrorInfo?: string };
+          } | undefined;
           if (turn?.status === "completed") status = "completed";
           else if (turn?.status === "interrupted" || turn?.status === "cancelled") status = "cancelled";
           else status = "failed";
-          finish({ status, responseText: responseText.trim() });
+          finish({
+            status, responseText: responseText.trim(), error: turn?.error?.message,
+            ...(turn?.error?.codexErrorInfo === "usageLimitExceeded" ? { failureReason: "quota_exhausted" } : {}),
+          });
         }
       });
 
@@ -271,6 +284,7 @@ export class CodexAdapter implements AgentAdapter {
           status: "failed",
           responseText: responseText.trim(),
           error: "Codex turn timed out",
+          failureReason: "timeout",
         });
       }, 120000);
 
@@ -280,6 +294,7 @@ export class CodexAdapter implements AgentAdapter {
       }).catch((err: Error) => {
         if (settled) return;
         settled = true;
+        removeCloseListener();
         clearTimeout(timeout);
         unsubscribe();
         reject(err);

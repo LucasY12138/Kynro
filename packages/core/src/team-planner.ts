@@ -335,7 +335,7 @@ export class TeamPlanner {
       }
     }
 
-    this.store.updateTask(taskId, { ownerInstanceId: instanceId });
+    this.store.updateTask(taskId, { ownerInstanceId: instanceId }, this.sessionId);
     this.store.appendEvent(this.sessionId, "task.assigned", "core", {
       taskId,
       ownerInstanceId: instanceId,

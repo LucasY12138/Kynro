@@ -22,18 +22,18 @@ test("migrations up, down rollback, and pre-migration backup work cleanly", (t) 
   assert.ok(!store1.listTables().includes("action_executions"));
   store1.close();
 
-  // Upgrade to v3 -> should create pre-migration backup
+  // Upgrade to v4 -> should create pre-migration backup
   const store2 = new SessionStore({ dbPath, migrations: MIGRATIONS });
-  assert.equal(store2.getSchemaVersion(), 3);
+  assert.equal(store2.getSchemaVersion(), 4);
   assert.ok(store2.lastBackupPath && existsSync(store2.lastBackupPath));
   assert.ok(store2.listTables().includes("action_executions"));
   assert.ok(store2.listTables().includes("turns"));
   assert.ok(store2.listTables().includes("team_members"));
   assert.ok(store2.listTables().includes("reviews"));
 
-  // Rollback from v3 -> v1 -> v0 and re-apply
+  // Rollback from v4 -> v1 -> v0 and re-apply
   const revertedTo1 = store2.migrateDown(1);
-  assert.deepEqual(revertedTo1, [3, 2]);
+  assert.deepEqual(revertedTo1, [4, 3, 2]);
   assert.equal(store2.getSchemaVersion(), 1);
   assert.ok(!store2.listTables().includes("action_executions"));
   assert.ok(!store2.listTables().includes("team_members"));
@@ -44,8 +44,8 @@ test("migrations up, down rollback, and pre-migration backup work cleanly", (t) 
   assert.deepEqual(store2.listTables(), ["schema_migrations"]);
 
   const reapplied = store2.migrateUp();
-  assert.deepEqual(reapplied, [1, 2, 3]);
-  assert.equal(store2.getSchemaVersion(), 3);
+  assert.deepEqual(reapplied, [1, 2, 3, 4]);
+  assert.equal(store2.getSchemaVersion(), 4);
   store2.close();
 });
 
@@ -157,4 +157,23 @@ test("atomic Master switch, event replay, secret redaction, and idempotent execu
   assert.equal(store.purgeSession(snap.sessionId), true);
   assert.equal(store.getSessionSnapshot(snap.sessionId), null);
   store.close();
+});
+
+test("same task names in two sessions keep independent dependencies and evidence", (t) => {
+  const projectRoot = tempDir(t);
+  const store = new SessionStore({ dbPath: join(projectRoot, "tasks.db") });
+  t.after(() => store.close());
+  const first = store.createSession({ projectRoot, masterProvider: "codex" }).sessionId;
+  const second = store.createSession({ projectRoot, masterProvider: "codex" }).sessionId;
+  for (const session of [first, second]) {
+    store.saveTaskPlan(session, 1, [
+      { id: "api", title: session, dependsOn: [] },
+      { id: "ui", title: "UI", dependsOn: ["api"] },
+    ]);
+  }
+  store.updateTask("api", { status: "verified" }, first);
+  assert.equal(store.listTasks(first).find(task => task.id === "api")?.title, first);
+  assert.equal(store.listTasks(second).find(task => task.id === "api")?.status, "pending");
+  assert.deepEqual(store.listTasks(second).find(task => task.id === "ui")?.dependsOn, ["api"]);
+  assert.throws(() => store.updateTask("api", { status: "failed" }), /ambiguous/);
 });

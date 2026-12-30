@@ -34,6 +34,7 @@ test("greets with Hello", () => assert.equal(greet("Kynro"), "Hello, Kynro!"));
       version: "0.180.0",
       remainingPercent: 80,
       onTurn: async (input) => {
+        if (!input.executeTool) return { status: "completed", responseText: "Use AUTH_401." };
         const readRes = await input.executeTool!({ id: "r1", kind: "file_read", path: "greet.mjs" });
         assert.equal(readRes.ok, true);
         const writeRes = await input.executeTool!({
@@ -148,12 +149,15 @@ test("greets with Hello", () => assert.equal(greet("Kynro"), "Hello, Kynro!"));
 
   const chatOut = await cli2.executeInput("/chat agy#1 Ready for contract review");
   assert.ok(chatOut.output.includes("[OK] Message"));
+  assert.match(chatOut.output, /agy#1:unknown/);
+  assert.match(chatOut.output, /Agy reviewed/);
 
   const bcOut = await cli2.executeInput("/broadcast Standup check");
   assert.ok(bcOut.output.includes("[OK] Broadcast"));
 
   const discOut = await cli2.executeInput("/discuss Login error schema");
   assert.ok(discOut.output.includes("[OK] Discussion"));
+  assert.match(discOut.output, /Use AUTH_401/);
 
   const bgPrompt = await cli2.executeInput("/background 20");
   assert.ok(bgPrompt.output.includes("[CONFIRM REQUIRED]"));
@@ -190,4 +194,28 @@ test("narrow-terminal rendering uses clear text badges without relying on ANSI c
   );
   assert.ok(header.includes("=== Kynro Session S1 ==="));
   assert.ok(!header.includes("\u001b["));
+});
+
+test("normal CLI turn switches on exhausted quota and never replays a started turn", async t => {
+  const dir = tempDir(t);
+  for (const preflight of [true, false]) {
+    const registry = new AdapterRegistry();
+    const codex = new FakeAdapter({
+      provider: "codex", version: "0.180.0", remainingPercent: preflight ? 0 : 20,
+      onTurn: async () => ({ status: "failed", responseText: "", failureReason: "quota_exhausted" }),
+    });
+    const agy = new FakeAdapter({ provider: "agy", version: "1.6.5" });
+    registry.register(codex);
+    registry.register(agy);
+    const cli = new KynroCli({ projectRoot: dir, registry });
+    try {
+      const turn = await cli.executeInput("Do this once");
+      assert.match(turn.output, /Auto-failover/);
+      assert.equal(cli.getSnapshot()?.masterProvider, "agy");
+      assert.equal(codex.history.length, preflight ? 0 : 1);
+      assert.equal(agy.history.length, preflight ? 1 : 0);
+    } finally {
+      await cli.close();
+    }
+  }
 });

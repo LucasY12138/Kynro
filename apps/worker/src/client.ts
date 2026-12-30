@@ -40,6 +40,8 @@ export class WorkerClient {
       sock.once("error", reject);
       sock.once("connect", () => {
         sock.off("error", reject);
+        // A worker can exit while a request is in flight. The close handler rejects it.
+        sock.on("error", () => sock.destroy());
         this.socket = sock;
         const rl = createInterface({ input: sock });
         rl.on("line", (line) => this.handleLine(line));

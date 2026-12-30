@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { copyFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -145,7 +145,7 @@ export class SessionStore {
         statSync(this.dbPath).size > 0
       ) {
         const backup = `${this.dbPath}.bak.${Date.now()}`;
-        copyFileSync(this.dbPath, backup);
+        this.db.prepare("VACUUM INTO ?").run(backup);
         this.lastBackupPath = backup;
       }
       this.migrateUp();
@@ -1102,6 +1102,15 @@ export class SessionStore {
     }));
   }
 
+  // Existing v3 rows keep their primary keys and foreign keys.
+  private taskKey(taskId: string, sessionId?: string): string {
+    const rows = this.db.prepare(
+      "SELECT id FROM tasks WHERE local_id = ? AND (? IS NULL OR session_id = ?)",
+    ).all(taskId, sessionId ?? null, sessionId ?? null);
+    if (rows.length !== 1) throw new Error(`Unknown or ambiguous task: ${taskId}`);
+    return String(rows[0]!.id);
+  }
+
   saveTaskPlan(
     sessionId: string,
     masterEpoch: number,
@@ -1122,14 +1131,16 @@ export class SessionStore {
       for (const task of tasks) {
         this.db
           .prepare(
-            `INSERT INTO tasks (id, session_id, title, status, owner_agent_id, created_epoch, created_at, updated_at)
-             VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+            `INSERT INTO tasks (id, session_id, local_id, title, status, owner_agent_id, created_epoch, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+             ON CONFLICT(session_id, local_id) DO UPDATE SET
+               status = 'pending',
+               created_epoch = excluded.created_epoch,
                title = excluded.title,
                owner_agent_id = COALESCE(excluded.owner_agent_id, tasks.owner_agent_id),
                updated_at = excluded.updated_at`,
           )
-          .run(task.id, sessionId, task.title, task.ownerInstanceId ?? null, masterEpoch, now, now);
+          .run(randomUUID(), sessionId, task.id, task.title, task.ownerInstanceId ?? null, masterEpoch, now, now);
 
         this.db
           .prepare(
@@ -1138,10 +1149,10 @@ export class SessionStore {
              ON CONFLICT(task_id) DO UPDATE SET
                description = excluded.description,
                role_hint = excluded.role_hint,
-               claimed_paths_json = excluded.claimed_paths_json`,
+               claimed_paths_json = excluded.claimed_paths_json, evidence_json = NULL, review_round = 0`,
           )
           .run(
-            task.id,
+            this.taskKey(task.id, sessionId),
             task.description ?? null,
             task.roleHint ?? null,
             JSON.stringify(task.claimedPaths ?? []),
@@ -1149,11 +1160,12 @@ export class SessionStore {
       }
 
       for (const task of tasks) {
-        this.db.prepare("DELETE FROM dependencies WHERE task_id = ?").run(task.id);
+        const key = this.taskKey(task.id, sessionId);
+        this.db.prepare("DELETE FROM dependencies WHERE task_id = ?").run(key);
         for (const dep of task.dependsOn) {
           this.db
             .prepare("INSERT OR IGNORE INTO dependencies (task_id, depends_on_task_id) VALUES (?, ?)")
-            .run(task.id, dep);
+            .run(key, this.taskKey(dep, sessionId));
         }
       }
 
@@ -1179,10 +1191,10 @@ export class SessionStore {
 
     return rows.map((r) => {
       const deps = this.db
-        .prepare("SELECT depends_on_task_id FROM dependencies WHERE task_id = ?")
+        .prepare("SELECT t.local_id AS depends_on_task_id FROM dependencies d JOIN tasks t ON t.id = d.depends_on_task_id WHERE d.task_id = ?")
         .all(String(r.id)) as Array<{ depends_on_task_id: string }>;
       return {
-        id: String(r.id),
+        id: String(r.local_id),
         sessionId: String(r.session_id),
         title: String(r.title),
         ...(r.description ? { description: String(r.description) } : {}),
@@ -1212,28 +1224,30 @@ export class SessionStore {
       evidence?: TaskEvidence | null;
       reviewRound?: number;
     },
+    sessionId?: string,
   ): void {
     this.assertWritable();
+    const key = this.taskKey(taskId, sessionId);
     const now = new Date().toISOString();
     if (updates.status !== undefined) {
       this.db
         .prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?")
-        .run(updates.status, now, taskId);
+        .run(updates.status, now, key);
     }
     if (updates.ownerInstanceId !== undefined) {
       this.db
         .prepare("UPDATE tasks SET owner_agent_id = ?, updated_at = ? WHERE id = ?")
-        .run(updates.ownerInstanceId, now, taskId);
+        .run(updates.ownerInstanceId, now, key);
     }
     if (updates.evidence !== undefined) {
       this.db
         .prepare("UPDATE task_meta SET evidence_json = ? WHERE task_id = ?")
-        .run(updates.evidence ? JSON.stringify(updates.evidence) : null, taskId);
+        .run(updates.evidence ? JSON.stringify(updates.evidence) : null, key);
     }
     if (updates.reviewRound !== undefined) {
       this.db
         .prepare("UPDATE task_meta SET review_round = ? WHERE task_id = ?")
-        .run(updates.reviewRound, taskId);
+        .run(updates.reviewRound, key);
     }
   }
 
@@ -1463,6 +1477,17 @@ export class SessionStore {
     return { id, filePath, sha256: digest };
   }
 
+  readArtifact(sessionId: string, id: string): string {
+    const row = this.db.prepare("SELECT file_path, sha256 FROM artifacts WHERE session_id = ? AND id = ?")
+      .get(sessionId, id);
+    if (!row) throw new Error("Missing task artifact");
+    const content = readFileSync(String(row.file_path), "utf8");
+    if (createHash("sha256").update(content).digest("hex") !== row.sha256) {
+      throw new Error("Task artifact changed");
+    }
+    return content;
+  }
+
   createReview(params: {
     sessionId: string;
     taskId: string;
@@ -1482,7 +1507,7 @@ export class SessionStore {
       .run(
         id,
         params.sessionId,
-        params.taskId,
+        this.taskKey(params.taskId, params.sessionId),
         params.authorInstanceId,
         params.reviewerInstanceId,
         params.round,
@@ -1517,17 +1542,14 @@ export class SessionStore {
   listReviews(sessionId: string, taskId?: string): ReviewRecord[] {
     if (this.readOnlyRecovery) return [];
     if (!this.listTables().includes("reviews")) return [];
-    const rows = taskId
-      ? (this.db
-          .prepare("SELECT * FROM reviews WHERE session_id = ? AND task_id = ? ORDER BY round ASC")
-          .all(sessionId, taskId) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare("SELECT * FROM reviews WHERE session_id = ? ORDER BY created_at ASC")
-          .all(sessionId) as Array<Record<string, unknown>>);
+    const rows = this.db.prepare(
+      `SELECT r.*, t.local_id FROM reviews r JOIN tasks t ON t.id = r.task_id
+       WHERE r.session_id = ? AND (? IS NULL OR t.local_id = ?) ORDER BY r.created_at, r.round`,
+    ).all(sessionId, taskId ?? null, taskId ?? null);
     return rows.map((r) => ({
       id: String(r.id),
       sessionId: String(r.session_id),
-      taskId: String(r.task_id),
+      taskId: String(r.local_id),
       authorInstanceId: String(r.author_instance_id),
       reviewerInstanceId: String(r.reviewer_instance_id),
       round: Number(r.round),

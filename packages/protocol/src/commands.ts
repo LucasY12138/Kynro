@@ -45,6 +45,8 @@ export function parseCliInput(rawInput: string): ParsedCliCommand {
       return rest.length > 0 ? { kind: "broadcast", message: rest.join(" ") } : { kind: "broadcast" };
     case "/discuss":
       return rest.length > 0 ? { kind: "discuss", topic: rest.join(" ") } : { kind: "discuss" };
+    case "/run":
+      return { kind: "run", args: rest };
     case "/review":
       return {
         kind: "review",
