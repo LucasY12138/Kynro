@@ -1,0 +1,52 @@
+name: Release Beta
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: "Publish to npm with --tag beta (requires NPM_TOKEN and prior human live matrix sign-off)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  offline-gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [24, 26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts
+      - run: npm run release:gate
+
+  publish-beta:
+    needs: offline-gate
+    if: ${{ inputs.publish_npm == true }}
+    runs-on: ubuntu-latest
+    environment: npm-beta-release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Publish pre-release to npm (beta tag)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --tag beta --access public --provenance

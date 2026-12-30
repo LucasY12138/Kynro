@@ -1,0 +1,26 @@
+{
+  "name": "@kynro/cli",
+  "version": "0.1.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "kynro": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@kynro/protocol": "*",
+    "@kynro/store": "*",
+    "@kynro/policy": "*",
+    "@kynro/adapters": "*",
+    "@kynro/core": "*",
+    "@kynro/worker": "*"
+  },
+  "files": ["dist"]
+}

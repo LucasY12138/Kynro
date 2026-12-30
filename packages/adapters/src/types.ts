@@ -1,0 +1,76 @@
+import type { ProviderCapabilities, ProviderId, UsageReading } from "@kynro/protocol";
+
+export interface ProbeResult {
+  provider: ProviderId;
+  available: boolean;
+  binaryFound: boolean;
+  version: string | null;
+  loginStatus: "verified" | "unauthenticated" | "unknown";
+  loginDetails: string;
+  capabilities: ProviderCapabilities;
+  usage: UsageReading;
+  issues: string[];
+  connectHint: string;
+}
+
+export interface AdapterStartOptions {
+  cwd: string;
+  model?: string | null;
+  readOnly?: boolean;
+}
+
+export interface AdapterSessionHandle {
+  provider: ProviderId;
+  nativeSessionRef: string;
+  nativeVersion: string | null;
+  model: string | null;
+  resumed: boolean;
+}
+
+export interface ToolActionProposal {
+  id: string;
+  kind: "file_read" | "file_write" | "command_run";
+  path?: string;
+  content?: string;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+}
+
+export interface ToolActionResult {
+  ok: boolean;
+  status: "allowed" | "denied" | "waiting_approval" | "error";
+  output?: string;
+  approvalId?: string;
+  error?: string;
+}
+
+export interface AdapterSendInput {
+  prompt: string;
+  handoffContext?: string;
+  executeTool?: (proposal: ToolActionProposal) => Promise<ToolActionResult>;
+}
+
+export type AdapterEvent =
+  | { type: "delta"; text: string }
+  | { type: "tool_status"; tool: string; status: string }
+  | { type: "notice"; message: string };
+
+export interface AdapterTurnResult {
+  status: "completed" | "cancelled" | "failed" | "waiting_approval";
+  responseText: string;
+  pendingApprovalIds?: string[];
+  error?: string;
+}
+
+export interface AgentAdapter {
+  readonly provider: ProviderId;
+  probe(): Promise<ProbeResult>;
+  capabilities(): ProviderCapabilities;
+  start(opts: AdapterStartOptions): Promise<AdapterSessionHandle>;
+  resume(nativeSessionRef: string, opts: AdapterStartOptions): Promise<AdapterSessionHandle>;
+  send(input: AdapterSendInput, onEvent?: (event: AdapterEvent) => void): Promise<AdapterTurnResult>;
+  cancel(): Promise<void>;
+  readUsage(): Promise<UsageReading>;
+  close(): Promise<void>;
+}

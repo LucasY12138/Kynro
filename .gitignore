@@ -1,5 +1,5 @@
 node_modules/
-*.log
+dist/
+*.tsbuildinfo
+.kynro/
 .DS_Store
-.env*
-__pycache__/

@@ -1,0 +1,160 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SessionStore, StoreReadOnlyError, MIGRATIONS } from "./index.js";
+
+function tempDir(t: test.TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "kynro-store-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("migrations up, down rollback, and pre-migration backup work cleanly", (t) => {
+  const dir = tempDir(t);
+  const dbPath = join(dir, "kynro.db");
+
+  // Start at migration v1 only
+  const store1 = new SessionStore({ dbPath, migrations: MIGRATIONS.slice(0, 1) });
+  assert.equal(store1.getSchemaVersion(), 1);
+  assert.ok(store1.listTables().includes("sessions"));
+  assert.ok(!store1.listTables().includes("action_executions"));
+  store1.close();
+
+  // Upgrade to v3 -> should create pre-migration backup
+  const store2 = new SessionStore({ dbPath, migrations: MIGRATIONS });
+  assert.equal(store2.getSchemaVersion(), 3);
+  assert.ok(store2.lastBackupPath && existsSync(store2.lastBackupPath));
+  assert.ok(store2.listTables().includes("action_executions"));
+  assert.ok(store2.listTables().includes("turns"));
+  assert.ok(store2.listTables().includes("team_members"));
+  assert.ok(store2.listTables().includes("reviews"));
+
+  // Rollback from v3 -> v1 -> v0 and re-apply
+  const revertedTo1 = store2.migrateDown(1);
+  assert.deepEqual(revertedTo1, [3, 2]);
+  assert.equal(store2.getSchemaVersion(), 1);
+  assert.ok(!store2.listTables().includes("action_executions"));
+  assert.ok(!store2.listTables().includes("team_members"));
+
+  const revertedTo0 = store2.migrateDown(0);
+  assert.deepEqual(revertedTo0, [1]);
+  assert.equal(store2.getSchemaVersion(), 0);
+  assert.deepEqual(store2.listTables(), ["schema_migrations"]);
+
+  const reapplied = store2.migrateUp();
+  assert.deepEqual(reapplied, [1, 2, 3]);
+  assert.equal(store2.getSchemaVersion(), 3);
+  store2.close();
+});
+
+test("corrupted database enters read-only recovery mode instead of overwriting", (t) => {
+  const dir = tempDir(t);
+  const dbPath = join(dir, "corrupt.db");
+  writeFileSync(dbPath, "NOT A VALID SQLITE DATABASE HEADER !@#$%");
+
+  const store = new SessionStore({ dbPath });
+  assert.equal(store.readOnlyRecovery, true);
+  assert.ok(store.recoveryReason && store.recoveryReason.length > 0);
+  assert.throws(
+    () => store.createSession({ projectRoot: dir, masterProvider: "codex" }),
+    StoreReadOnlyError,
+  );
+  store.close();
+});
+
+test("atomic Master switch, event replay, secret redaction, and idempotent executions", (t) => {
+  const dir = tempDir(t);
+  const dbPath = join(dir, "session.db");
+  const store = new SessionStore({ dbPath });
+
+  const snap = store.createSession({
+    projectRoot: dir,
+    masterProvider: "codex",
+    masterModel: "default",
+  });
+  assert.equal(snap.masterEpoch, 1);
+  assert.equal(snap.lastSeq, 1);
+
+  // Switch epoch 1 -> 2
+  const sw = store.switchMasterAtomic({
+    sessionId: snap.sessionId,
+    expectedEpoch: 1,
+    nextProvider: "agy",
+    nextModel: "gemini-2.5-pro",
+    reason: "user /model",
+    actor: "cli",
+  });
+  assert.equal(sw.ok, true);
+  if (sw.ok) {
+    assert.equal(sw.newEpoch, 2);
+    assert.equal(sw.event.type, "master.switched");
+  }
+
+  // Stale epoch rejected
+  const stale = store.switchMasterAtomic({
+    sessionId: snap.sessionId,
+    expectedEpoch: 1,
+    nextProvider: "codex",
+    nextModel: null,
+    reason: "stale",
+    actor: "cli",
+  });
+  assert.deepEqual(stale, { ok: false, reason: "stale_master_epoch" });
+
+  // Event redaction
+  const evt = store.appendEvent(snap.sessionId, "turn.started", "agy", {
+    note: "api_key=sk-1234567890abcdef123456",
+    token: "super-secret-token",
+  });
+  assert.ok(!JSON.stringify(evt.payload).includes("sk-1234567890"));
+  assert.equal(evt.payload.token, "[REDACTED]");
+
+  // Replay since seq 1
+  const replayed = store.getEventsSince(snap.sessionId, 1);
+  assert.equal(replayed.length, 2);
+  assert.equal(replayed[0]?.type, "master.switched");
+  assert.equal(replayed[1]?.type, "turn.started");
+
+  // Idempotent action execution claim + simulated SIGKILL recovery
+  const claim1 = store.claimActionExecution({
+    idempotencyKey: "idem-1",
+    sessionId: snap.sessionId,
+    masterEpoch: 2,
+    actorId: "agy",
+    actionKind: "command_run",
+    command: "npm",
+    args: ["test"],
+    cwd: dir,
+  });
+  assert.equal(claim1.claimed, true);
+
+  // Simulate restart without finishing execution
+  const interrupted = store.reconcileInterruptedExecutions(snap.sessionId);
+  assert.equal(interrupted.length, 1);
+  assert.equal(interrupted[0]?.status, "aborted_unknown");
+
+  // Replay tries to claim same idempotencyKey -> blocked!
+  const claim2 = store.claimActionExecution({
+    idempotencyKey: "idem-1",
+    sessionId: snap.sessionId,
+    masterEpoch: 2,
+    actorId: "agy",
+    actionKind: "command_run",
+    command: "npm",
+    args: ["test"],
+    cwd: dir,
+  });
+  assert.equal(claim2.claimed, false);
+  if (!claim2.claimed) {
+    assert.equal(claim2.existing.status, "aborted_unknown");
+  }
+
+  // Export redacted & purge
+  const exported = store.exportRedactedSession(snap.sessionId);
+  assert.ok(exported);
+  assert.equal(store.purgeSession(snap.sessionId), true);
+  assert.equal(store.getSessionSnapshot(snap.sessionId), null);
+  store.close();
+});

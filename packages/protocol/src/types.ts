@@ -1,0 +1,359 @@
+export const PROTOCOL_VERSION = "1.0" as const;
+
+export type ProviderId = "codex" | "agy" | "claude" | "fake" | (string & {});
+
+export type SupportTier = "primary" | "experimental" | "unsupported";
+
+export type SessionMode = "foreground" | "background";
+
+export type SessionStatus = "active" | "paused" | "stopped" | "corrupted_readonly";
+
+export type DataClassification = "public" | "workspace" | "restricted" | "secret";
+
+export type ApprovalStatus =
+  | "pending"
+  | "approved"
+  | "denied"
+  | "expired"
+  | "invalidated"
+  | "executing"
+  | "executed"
+  | "failed";
+
+export type ActionKind =
+  | "file_read"
+  | "file_write"
+  | "command_run"
+  | "install_dependency"
+  | "git_commit"
+  | "git_push"
+  | "destructive"
+  | "data_share";
+
+export type AgentRole = "lead" | "frontend" | "backend" | "reviewer" | "qa" | "general";
+
+export type TaskStatus =
+  | "pending"
+  | "queued"
+  | "running"
+  | "reported"
+  | "in_review"
+  | "verified"
+  | "failed"
+  | "paused";
+
+export type MessageKind =
+  | "question"
+  | "answer"
+  | "handoff"
+  | "review_request"
+  | "review_verdict"
+  | "broadcast"
+  | "notice";
+
+export type ReceiptStatus = "queued" | "delivered" | "read" | "unknown" | "failed";
+
+export interface ProviderCapabilities {
+  provider: ProviderId;
+  version: string | null;
+  tier: SupportTier;
+  officialLoginVerified: boolean;
+  canLead: boolean;
+  canEditFiles: boolean;
+  canRunCommands: boolean;
+  canResumeSession: boolean;
+  canInterrupt: boolean;
+  canReadUsage: boolean;
+  highRiskDisabled: boolean;
+  highRiskDisabledReason?: string;
+  notes: string[];
+}
+
+export interface UsageReading {
+  provider: ProviderId;
+  source: "provider_api" | "provider_cli" | "estimated" | "unknown";
+  reportedAt: string;
+  remainingPercent: number | null;
+  usedPercent: number | null;
+  summary: string;
+  overageRisk: "none_known" | "possible" | "unknown";
+}
+
+export interface TeamMember {
+  instanceId: string;
+  provider: ProviderId;
+  model: string | null;
+  role: AgentRole;
+  priority: number;
+  status: "ready" | "busy" | "unavailable" | "paused";
+  worktreePath: string | null;
+  capabilities: ProviderCapabilities;
+}
+
+export interface TaskEvidence {
+  diffHash: string;
+  diffArtifactId?: string;
+  testOutputArtifactId?: string;
+  testsPassed: boolean;
+  testCommands: string[];
+  reportedBy: string;
+  reportedAt: string;
+}
+
+export interface TaskNode {
+  id: string;
+  sessionId: string;
+  title: string;
+  description?: string;
+  roleHint?: AgentRole;
+  status: TaskStatus;
+  ownerInstanceId: string | null;
+  dependsOn: string[];
+  claimedPaths: string[];
+  createdEpoch: number;
+  evidence?: TaskEvidence | null;
+  reviewRound: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReviewRecord {
+  id: string;
+  sessionId: string;
+  taskId: string;
+  authorInstanceId: string;
+  reviewerInstanceId: string;
+  round: number;
+  diffHash: string;
+  verdict: "pending" | "approved" | "changes_requested" | "rejected";
+  comments: string;
+  createdAt: string;
+  completedAt?: string;
+}
+
+export interface AgentMessage {
+  id: string;
+  protocolVersion: typeof PROTOCOL_VERSION;
+  sessionId: string;
+  taskId: string | null;
+  threadId: string;
+  seq: number;
+  from: string;
+  to: string;
+  kind: MessageKind;
+  replyTo: string | null;
+  ttlSeconds: number;
+  classification: DataClassification;
+  dedupeKey: string;
+  body: string;
+  artifactIds: string[];
+  createdAt: string;
+}
+
+export interface MessageReceipt {
+  messageId: string;
+  receiver: string;
+  status: ReceiptStatus;
+  updatedAt: string;
+}
+
+export interface BackgroundConsent {
+  consentedBy: string;
+  consentedAt: string;
+  expiresAt: string;
+  ttlMinutes: number;
+  budgetCapSummary: string;
+  allowedProviders: ProviderId[];
+}
+
+export interface ApprovalRecord {
+  id: string;
+  sessionId: string;
+  actorId: string;
+  masterEpoch: number;
+  actionKind: ActionKind;
+  command: string;
+  args: string[];
+  cwd: string;
+  scopeSummary: string;
+  denialConsequence: string;
+  contentHash: string;
+  policyVersion: string;
+  idempotencyKey: string;
+  status: ApprovalStatus;
+  createdAt: string;
+  expiresAt: string;
+  decidedAt?: string;
+  decisionNote?: string;
+}
+
+export interface SessionSnapshot {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  sessionId: string;
+  projectRoot: string;
+  status: SessionStatus;
+  mode: SessionMode;
+  backgroundConsent: BackgroundConsent | null;
+  masterProvider: ProviderId | null;
+  masterModel: string | null;
+  masterEpoch: number;
+  lastSeq: number;
+  budgetSummary: string;
+  forbidExtraCost: boolean;
+  pendingApprovals: ApprovalRecord[];
+  activeTurnId: string | null;
+  allowedProviders: ProviderId[];
+  dataScopes: Record<string, string[]>;
+  team: TeamMember[];
+  updatedAt: string;
+}
+
+export type SessionEventType =
+  | "session.created"
+  | "session.resumed"
+  | "session.paused"
+  | "session.stopped"
+  | "master.switched"
+  | "master.switch_rejected"
+  | "turn.started"
+  | "turn.delta"
+  | "turn.completed"
+  | "turn.cancelled"
+  | "turn.failed"
+  | "tool.authorized"
+  | "tool.denied"
+  | "tool.executed"
+  | "approval.requested"
+  | "approval.approved"
+  | "approval.denied"
+  | "approval.invalidated"
+  | "usage.updated"
+  | "team.updated"
+  | "plan.created"
+  | "plan.rejected"
+  | "task.assigned"
+  | "task.completed"
+  | "task.verified"
+  | "message.sent"
+  | "message.delivered"
+  | "message.read"
+  | "review.requested"
+  | "review.completed"
+  | "apply.completed"
+  | "apply.paused"
+  | "failover.triggered"
+  | "failover.paused"
+  | "background.enabled"
+  | "background.expired"
+  | "error.raised";
+
+export interface SessionEvent<T extends Record<string, unknown> = Record<string, unknown>> {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  eventId: string;
+  sessionId: string;
+  seq: number;
+  masterEpoch: number;
+  type: SessionEventType;
+  actor: string;
+  timestamp: string;
+  payload: T;
+}
+
+export interface TurnSummary {
+  turnId: string;
+  masterProvider: ProviderId;
+  masterModel: string | null;
+  masterEpoch: number;
+  status: "completed" | "cancelled" | "failed" | "waiting_approval";
+  responseText: string;
+  appliedChanges: string[];
+  unappliedChanges: string[];
+  failedActions: string[];
+  pendingApprovals: string[];
+  testsRun: Array<{ command: string; passed: boolean; exitCode: number }>;
+  durationMs: number;
+}
+
+export type WorkerMethod =
+  | "ping"
+  | "attach"
+  | "detach"
+  | "snapshot"
+  | "events.since"
+  | "turn.submit"
+  | "turn.cancel"
+  | "master.switch"
+  | "approval.decide"
+  | "doctor"
+  | "usage.read"
+  | "settings.get"
+  | "settings.update"
+  | "team.dev"
+  | "team.list"
+  | "team.update"
+  | "plan.create"
+  | "tasks.list"
+  | "task.assign"
+  | "message.send"
+  | "message.broadcast"
+  | "message.discuss"
+  | "review.run"
+  | "background.enable"
+  | "failover.trigger"
+  | "session.stop";
+
+export interface WorkerRequest {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  id: string;
+  token: string;
+  controllerId: string;
+  method: WorkerMethod;
+  params?: Record<string, unknown>;
+}
+
+export interface WorkerResponse {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: {
+    code: string;
+    message: string;
+    retryable?: boolean;
+  };
+}
+
+export interface WorkerPushFrame {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  kind: "event";
+  event: SessionEvent;
+}
+
+export type WorkerFrame = WorkerResponse | WorkerPushFrame;
+
+export type ParsedCliCommand =
+  | { kind: "prompt"; text: string }
+  | { kind: "help" }
+  | { kind: "doctor" }
+  | { kind: "connect"; provider?: string }
+  | { kind: "model"; target?: string }
+  | { kind: "dev"; args: string[] }
+  | { kind: "agents" }
+  | { kind: "team"; args: string[] }
+  | { kind: "plan"; args: string[] }
+  | { kind: "assign"; taskId?: string; instanceId?: string }
+  | { kind: "tasks" }
+  | { kind: "chat"; to?: string; message?: string }
+  | { kind: "broadcast"; message?: string }
+  | { kind: "discuss"; topic?: string }
+  | { kind: "review"; taskId?: string; reviewerId?: string }
+  | { kind: "background"; args: string[] }
+  | { kind: "status" }
+  | { kind: "usage" }
+  | { kind: "resume"; sessionId?: string }
+  | { kind: "stop"; target?: string }
+  | { kind: "settings"; args: string[] }
+  | { kind: "approve"; approvalId?: string }
+  | { kind: "deny"; approvalId?: string; reason?: string }
+  | { kind: "quit" }
+  | { kind: "unknown"; command: string; raw: string };

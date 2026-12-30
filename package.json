@@ -1,15 +1,42 @@
 {
-  "name": "kynro-phase0",
-  "private": true,
+  "name": "kynro",
+  "version": "0.1.0-beta.0",
+  "license": "MIT",
   "type": "module",
+  "description": "Universal Multi-Agent CLI — local orchestration with switchable native coding agents",
   "engines": {
     "node": ">=24.12"
   },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "bin": {
+    "kynro": "./apps/cli/dist/bin.js"
+  },
+  "files": [
+    "apps/*/dist/**",
+    "apps/*/package.json",
+    "packages/*/dist/**",
+    "packages/*/package.json",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "THIRD_PARTY_NOTICES.md",
+    "docs/**"
+  ],
   "scripts": {
-    "test": "node --test phase0/*.test.ts",
+    "build": "tsc -b",
+    "clean": "tsc -b --clean",
+    "typecheck": "tsc -b --noEmit && tsc -p tsconfig.phase0.json --noEmit",
+    "test": "npm run build && node --test packages/*/dist/**/*.test.js apps/*/dist/**/*.test.js tests/*.test.mjs examples/custom-adapter/*.test.mjs",
+    "test:phase0": "node --test phase0/*.test.ts",
+    "test:all": "npm test && npm run test:phase0",
+    "release:gate": "node scripts/release-gate.mjs",
+    "kynro": "node apps/cli/dist/bin.js",
+    "doctor": "npm run build && node apps/cli/dist/bin.js doctor",
     "probe": "node phase0/probe.ts",
     "bench": "node phase0/bench.ts",
-    "typecheck": "tsc",
     "terminal": "python3 phase0/terminal.py"
   },
   "devDependencies": {

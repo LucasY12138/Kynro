@@ -1,12 +1,13 @@
 {
-  "compilerOptions": {
-    "target": "ES2023",
-    "module": "NodeNext",
-    "types": ["node"],
-    "strict": true,
-    "noEmit": true,
-    "allowImportingTsExtensions": true,
-    "skipLibCheck": true
-  },
-  "include": ["phase0/*.ts"]
+  "files": [],
+  "references": [
+    { "path": "./packages/protocol" },
+    { "path": "./packages/store" },
+    { "path": "./packages/policy" },
+    { "path": "./packages/workspace" },
+    { "path": "./packages/adapters" },
+    { "path": "./packages/core" },
+    { "path": "./apps/worker" },
+    { "path": "./apps/cli" }
+  ]
 }

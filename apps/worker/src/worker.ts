@@ -1,0 +1,577 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, rmSync, unlinkSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import {
+  PROTOCOL_VERSION,
+  validateSchema,
+  workerRequestSchema,
+  type AgentRole,
+  type BackgroundConsent,
+  type ProviderId,
+  type SessionEvent,
+  type WorkerPushFrame,
+  type WorkerRequest,
+  type WorkerResponse,
+} from "@kynro/protocol";
+import { SessionStore } from "@kynro/store";
+import { WorkspaceManager } from "@kynro/workspace";
+import { createDefaultRegistry, type AdapterRegistry } from "@kynro/adapters";
+import {
+  CommsAndReviewEngine,
+  FailoverManager,
+  SessionCore,
+  TeamPlanner,
+  type FailoverReason,
+  type ProposedTask,
+  type TeamMemberSpec,
+} from "@kynro/core";
+
+export interface SessionWorkerOptions {
+  dbPath: string;
+  socketPath: string;
+  projectRoot: string;
+  sessionId?: string;
+  masterProvider?: ProviderId | null;
+  masterModel?: string | null;
+  allowedProviders?: ProviderId[];
+  registry?: AdapterRegistry;
+  token?: string;
+  stopOnForegroundDisconnect?: boolean;
+  allowExperimental?: boolean;
+}
+
+export class SessionWorker {
+  readonly socketPath: string;
+  readonly token: string;
+  readonly store: SessionStore;
+  readonly workspace: WorkspaceManager;
+  readonly core: SessionCore;
+  readonly planner: TeamPlanner;
+  readonly comms: CommsAndReviewEngine;
+  readonly failover: FailoverManager;
+  readonly sessionId: string;
+  private readonly server: Server;
+  private readonly stopOnForegroundDisconnect: boolean;
+  private readonly sockets = new Set<Socket>();
+  private activeController: { id: string; socket: Socket } | null = null;
+  private stopped = false;
+  private unsubscribeCore: (() => void) | null = null;
+  private backgroundExpiryTimer: NodeJS.Timeout | null = null;
+
+  constructor(opts: SessionWorkerOptions) {
+    this.socketPath = opts.socketPath;
+    this.token = opts.token ?? randomBytes(24).toString("hex");
+    this.stopOnForegroundDisconnect = opts.stopOnForegroundDisconnect ?? false;
+
+    this.store = new SessionStore({ dbPath: opts.dbPath });
+    if (this.store.readOnlyRecovery) {
+      throw new Error(`Database entered read-only recovery mode: ${this.store.recoveryReason}`);
+    }
+
+    let snap = opts.sessionId ? this.store.getSessionSnapshot(opts.sessionId) : null;
+    if (!snap) {
+      snap = this.store.createSession({
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+        projectRoot: opts.projectRoot,
+        masterProvider: opts.masterProvider ?? "codex",
+        masterModel: opts.masterModel ?? null,
+        allowedProviders: opts.allowedProviders ?? ["codex", "agy"],
+      });
+    }
+    this.sessionId = snap.sessionId;
+
+    const registry = opts.registry ?? createDefaultRegistry(opts.projectRoot);
+    this.workspace = new WorkspaceManager(opts.projectRoot);
+    this.core = new SessionCore({
+      store: this.store,
+      registry,
+      sessionId: this.sessionId,
+      ...(opts.allowExperimental !== undefined ? { allowExperimental: opts.allowExperimental } : {}),
+    });
+    this.planner = new TeamPlanner({
+      store: this.store,
+      registry,
+      workspace: this.workspace,
+      sessionId: this.sessionId,
+    });
+    this.comms = new CommsAndReviewEngine({
+      store: this.store,
+      sessionId: this.sessionId,
+    });
+    this.failover = new FailoverManager({
+      store: this.store,
+      core: this.core,
+      registry,
+      sessionId: this.sessionId,
+      ...(opts.allowExperimental !== undefined ? { allowExperimental: opts.allowExperimental } : {}),
+    });
+
+    this.unsubscribeCore = this.core.onEvent((event) => {
+      this.pushEvent(event);
+    });
+
+    this.server = createServer((socket) => this.handleConnection(socket));
+  }
+
+  async start(): Promise<void> {
+    await this.core.recoverAndResume();
+
+    const sockDir = dirname(this.socketPath);
+    mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(sockDir, 0o700);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
+    if (existsSync(this.socketPath)) {
+      unlinkSync(this.socketPath);
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      this.server.once("error", reject);
+      this.server.listen(this.socketPath, () => {
+        this.server.off("error", reject);
+        try {
+          chmodSync(this.socketPath, 0o600);
+        } catch {
+          // ignore
+        }
+        resolve();
+      });
+    });
+  }
+
+  private pushEvent(event: SessionEvent): void {
+    const controller = this.activeController;
+    if (!controller || controller.socket.destroyed) return;
+    const frame: WorkerPushFrame = {
+      protocolVersion: PROTOCOL_VERSION,
+      kind: "event",
+      event,
+    };
+    try {
+      controller.socket.write(`${JSON.stringify(frame)}\n`);
+    } catch {
+      // ignore broken pipe
+    }
+  }
+
+  private verifyToken(candidate: string): boolean {
+    const a = Buffer.from(this.token, "utf8");
+    const b = Buffer.from(candidate, "utf8");
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
+
+  private handleConnection(socket: Socket): void {
+    this.sockets.add(socket);
+    socket.on("error", () => {});
+
+    const rl = createInterface({ input: socket });
+    rl.on("line", (line) => {
+      void this.handleLine(socket, line);
+    });
+
+    socket.on("close", () => {
+      this.sockets.delete(socket);
+      rl.close();
+      if (this.activeController?.socket === socket) {
+        this.activeController = null;
+        if (!this.stopped) {
+          const snap = this.core.getSnapshot();
+          if (snap.mode === "foreground") {
+            void this.handleForegroundDisconnect();
+          }
+        }
+      }
+    });
+  }
+
+  /**
+   * Checks wall-clock background TTL (safe across OS sleep/hibernate clock jumps).
+   * If expired, cancels active turns, reverts to foreground paused state, and logs event.
+   */
+  async checkBackgroundExpiry(nowMs = Date.now()): Promise<boolean> {
+    if (this.stopped) return false;
+    const snap = this.core.getSnapshot();
+    if (snap.mode !== "background" || !snap.backgroundConsent) return false;
+    if (Date.parse(snap.backgroundConsent.expiresAt) > nowMs) return false;
+
+    await this.core.cancelActiveTurn();
+    this.store.setBackgroundConsent(this.sessionId, null);
+    this.store.updateSessionStatus(this.sessionId, "paused", null);
+    this.store.appendEvent(this.sessionId, "background.expired", "worker", {
+      expiredAt: snap.backgroundConsent.expiresAt,
+      reason: "ttl_elapsed",
+    });
+    if (this.backgroundExpiryTimer) {
+      clearInterval(this.backgroundExpiryTimer);
+      this.backgroundExpiryTimer = null;
+    }
+    return true;
+  }
+
+  private armBackgroundWatchdog(): void {
+    if (this.backgroundExpiryTimer) clearInterval(this.backgroundExpiryTimer);
+    this.backgroundExpiryTimer = setInterval(() => {
+      void this.checkBackgroundExpiry();
+    }, 1000);
+    this.backgroundExpiryTimer.unref();
+  }
+
+  private async handleForegroundDisconnect(): Promise<void> {
+    if (this.stopped) return;
+    await this.core.cancelActiveTurn();
+    if (this.stopped) return;
+    this.store.updateSessionStatus(this.sessionId, "paused", null);
+    this.store.appendEvent(this.sessionId, "session.paused", "worker", {
+      reason: "foreground_disconnect",
+    });
+    if (this.stopOnForegroundDisconnect) {
+      await this.stop();
+    }
+  }
+
+  private writeResponse(socket: Socket, resp: WorkerResponse): void {
+    if (socket.destroyed) return;
+    socket.write(`${JSON.stringify(resp)}\n`);
+  }
+
+  private async handleLine(socket: Socket, line: string): Promise<void> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      this.writeResponse(socket, {
+        protocolVersion: PROTOCOL_VERSION,
+        id: "unknown",
+        ok: false,
+        error: { code: "INVALID_JSON", message: "Malformed JSON request" },
+      });
+      return;
+    }
+
+    const validation = validateSchema(parsed, workerRequestSchema);
+    if (!validation.valid) {
+      const id =
+        typeof parsed === "object" && parsed !== null && "id" in parsed
+          ? String((parsed as { id: unknown }).id)
+          : "unknown";
+      this.writeResponse(socket, {
+        protocolVersion: PROTOCOL_VERSION,
+        id,
+        ok: false,
+        error: { code: "INVALID_REQUEST", message: validation.errors.join("; ") },
+      });
+      return;
+    }
+
+    const req = parsed as WorkerRequest;
+    if (!this.verifyToken(req.token)) {
+      this.writeResponse(socket, {
+        protocolVersion: PROTOCOL_VERSION,
+        id: req.id,
+        ok: false,
+        error: { code: "UNAUTHORIZED", message: "Invalid worker session token" },
+      });
+      return;
+    }
+
+    // Single active controller enforcement for non-ping/non-snapshot calls
+    if (
+      this.activeController &&
+      this.activeController.id !== req.controllerId &&
+      req.method !== "ping" &&
+      req.method !== "snapshot"
+    ) {
+      this.writeResponse(socket, {
+        protocolVersion: PROTOCOL_VERSION,
+        id: req.id,
+        ok: false,
+        error: {
+          code: "CONTROLLER_LOCKED",
+          message: `Session is currently controlled by '${this.activeController.id}'. Only one active controller is permitted.`,
+        },
+      });
+      return;
+    }
+
+    try {
+      const result = await this.dispatch(socket, req);
+      this.writeResponse(socket, {
+        protocolVersion: PROTOCOL_VERSION,
+        id: req.id,
+        ok: true,
+        result,
+      });
+    } catch (err) {
+      this.writeResponse(socket, {
+        protocolVersion: PROTOCOL_VERSION,
+        id: req.id,
+        ok: false,
+        error: {
+          code: "METHOD_FAILED",
+          message: (err as Error).message,
+        },
+      });
+    }
+  }
+
+  private async dispatch(socket: Socket, req: WorkerRequest): Promise<unknown> {
+    const params = req.params ?? {};
+
+    switch (req.method) {
+      case "ping":
+        return { alive: true, sessionId: this.sessionId, pid: process.pid };
+
+      case "attach": {
+        this.activeController = { id: req.controllerId, socket };
+        const fromSeq = typeof params.fromSeq === "number" ? params.fromSeq : 0;
+        return {
+          snapshot: this.core.getSnapshot(),
+          events: this.store.getEventsSince(this.sessionId, fromSeq),
+        };
+      }
+
+      case "detach": {
+        if (this.activeController?.id === req.controllerId) {
+          this.activeController = null;
+        }
+        return { detached: true };
+      }
+
+      case "snapshot":
+        return this.core.getSnapshot();
+
+      case "events.since": {
+        const fromSeq = typeof params.fromSeq === "number" ? params.fromSeq : 0;
+        return this.store.getEventsSince(this.sessionId, fromSeq);
+      }
+
+      case "doctor":
+        return this.core.doctor();
+
+      case "usage.read":
+        return this.core.readUsage();
+
+      case "master.switch": {
+        const provider = String(params.provider ?? "") as ProviderId;
+        const model = typeof params.model === "string" ? params.model : null;
+        const reason = typeof params.reason === "string" ? params.reason : "user_switch";
+        return this.core.switchMaster({ provider, model, reason });
+      }
+
+      case "turn.submit": {
+        const prompt = String(params.prompt ?? "");
+        const expectedEpoch =
+          typeof params.expectedEpoch === "number" ? params.expectedEpoch : undefined;
+        return this.core.runTurn(prompt, expectedEpoch);
+      }
+
+      case "turn.cancel": {
+        await this.core.cancelActiveTurn();
+        return { cancelled: true };
+      }
+
+      case "approval.decide": {
+        const approvalId = String(params.approvalId ?? "");
+        const approve = Boolean(params.approve);
+        const note = typeof params.note === "string" ? params.note : undefined;
+        return this.core.decideApproval({
+          approvalId,
+          approve,
+          ...(note ? { note } : {}),
+        });
+      }
+
+      case "settings.get":
+        return this.core.getSnapshot();
+
+      case "settings.update": {
+        return this.core.updateSettings({
+          ...(Array.isArray(params.allowedProviders)
+            ? { allowedProviders: params.allowedProviders as ProviderId[] }
+            : {}),
+          ...(typeof params.forbidExtraCost === "boolean"
+            ? { forbidExtraCost: params.forbidExtraCost }
+            : {}),
+          ...(typeof params.allowExperimental === "boolean"
+            ? { allowExperimental: params.allowExperimental }
+            : {}),
+        });
+      }
+
+      case "team.dev": {
+        const specs = Array.isArray(params.specs) ? (params.specs as TeamMemberSpec[]) : undefined;
+        return this.planner.initDevTeam(specs, {
+          ...(typeof params.allowExperimental === "boolean"
+            ? { allowExperimental: params.allowExperimental }
+            : {}),
+        });
+      }
+
+      case "team.list":
+        return this.planner.listMembers();
+
+      case "team.update": {
+        const instanceId = String(params.instanceId ?? "");
+        const role = String(params.role ?? "general") as AgentRole;
+        return this.planner.updateMemberRole(instanceId, role);
+      }
+
+      case "plan.create": {
+        const tasks = Array.isArray(params.tasks) ? (params.tasks as ProposedTask[]) : [];
+        return this.planner.proposeAndValidatePlan(tasks);
+      }
+
+      case "tasks.list":
+        return this.planner.listTasks();
+
+      case "task.assign": {
+        const taskId = String(params.taskId ?? "");
+        const instanceId = String(params.instanceId ?? "");
+        return this.planner.assignTask(taskId, instanceId);
+      }
+
+      case "message.send": {
+        const from = String(params.from ?? "user");
+        const to = String(params.to ?? "");
+        const body = String(params.body ?? "");
+        return this.comms.sendMessage({
+          from,
+          recipients: [to],
+          body,
+          ...(typeof params.threadId === "string" ? { threadId: params.threadId } : {}),
+          ...(typeof params.taskId === "string" ? { taskId: params.taskId } : {}),
+          ...(typeof params.dataTag === "string" ? { dataTag: params.dataTag } : {}),
+        });
+      }
+
+      case "message.broadcast": {
+        const from = String(params.from ?? "user");
+        const body = String(params.body ?? "");
+        const members = this.planner.listMembers();
+        const recipients = Array.isArray(params.recipients)
+          ? (params.recipients as string[])
+          : members.map((m) => m.instanceId);
+        return this.comms.sendMessage({
+          from,
+          recipients,
+          body,
+          kind: "broadcast",
+        });
+      }
+
+      case "message.discuss": {
+        const topic = String(params.topic ?? "");
+        const maxRounds = typeof params.maxRounds === "number" ? params.maxRounds : 2;
+        const members = this.planner.listMembers();
+        const participants =
+          members.length > 0
+            ? members.map((m) => m.instanceId)
+            : [this.core.getSnapshot().masterProvider ?? "master"];
+        return this.comms.runBoundedDiscussion({
+          topic,
+          participants,
+          maxRounds,
+          respond: async (p, round) => `[${p} round ${round}] Position on: ${topic}`,
+        });
+      }
+
+      case "review.run": {
+        const taskId = String(params.taskId ?? "");
+        const reviewerInstanceId = String(params.reviewerInstanceId ?? "");
+        const reviewedDiffHash = String(params.reviewedDiffHash ?? "");
+        const verdict = String(params.verdict ?? "approved") as
+          | "approved"
+          | "changes_requested"
+          | "rejected";
+        const comments = String(params.comments ?? "");
+        return this.comms.verifyCrossReview({
+          taskId,
+          reviewerInstanceId,
+          reviewedDiffHash,
+          verdict,
+          comments,
+        });
+      }
+
+      case "background.enable": {
+        const confirmed = Boolean(params.confirmed);
+        if (!confirmed) {
+          throw new Error(
+            "Explicit user confirmation (--confirm) is required to enable background mode.",
+          );
+        }
+        const ttlMinutes = Math.min(Math.max(Number(params.ttlMinutes ?? 30), 1), 480);
+        const snap = this.core.getSnapshot();
+        const now = new Date();
+        const consent: BackgroundConsent = {
+          consentedBy: req.controllerId,
+          consentedAt: now.toISOString(),
+          expiresAt: new Date(now.getTime() + ttlMinutes * 60_000).toISOString(),
+          ttlMinutes,
+          budgetCapSummary: String(params.budgetCapSummary ?? snap.budgetSummary),
+          allowedProviders: snap.allowedProviders,
+        };
+        this.store.setBackgroundConsent(this.sessionId, consent);
+        this.store.appendEvent(this.sessionId, "background.enabled", req.controllerId, {
+          ttlMinutes,
+          expiresAt: consent.expiresAt,
+          allowedProviders: consent.allowedProviders,
+        });
+        this.armBackgroundWatchdog();
+        return this.core.getSnapshot();
+      }
+
+      case "failover.trigger": {
+        const reason = String(params.reason ?? "quota_exhausted") as FailoverReason;
+        return this.failover.handleFailure({ reason });
+      }
+
+      case "session.stop": {
+        setImmediate(() => {
+          void this.stop();
+        });
+        return { stopping: true };
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.backgroundExpiryTimer) {
+      clearInterval(this.backgroundExpiryTimer);
+      this.backgroundExpiryTimer = null;
+    }
+    this.unsubscribeCore?.();
+    this.unsubscribeCore = null;
+    this.activeController = null;
+    for (const sock of this.sockets) {
+      sock.destroy();
+    }
+    this.sockets.clear();
+    await this.core.stop();
+    this.workspace.cleanupAll();
+    if (this.server.listening) {
+      await new Promise<void>((resolve) => {
+        this.server.close(() => resolve());
+      });
+    }
+    if (existsSync(this.socketPath)) {
+      try {
+        rmSync(this.socketPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    this.store.close();
+  }
+}
+
+export function defaultWorkerSocketPath(runtimeDir: string, sessionId: string): string {
+  return join(runtimeDir, `${sessionId}.sock`);
+}
