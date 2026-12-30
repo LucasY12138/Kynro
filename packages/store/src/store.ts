@@ -1211,7 +1211,7 @@ export class SessionStore {
          FROM tasks t
          LEFT JOIN task_meta m ON m.task_id = t.id
          WHERE t.session_id = ?
-         ORDER BY t.created_at ASC, t.id ASC`,
+         ORDER BY t.created_at ASC, t.rowid ASC`,
       )
       .all(sessionId) as Array<Record<string, unknown>>;
 
@@ -1481,7 +1481,7 @@ export class SessionStore {
   saveArtifact(params: {
     sessionId: string;
     taskId?: string | null;
-    kind: "diff" | "test_output" | "review" | "plan";
+    kind: "diff" | "test_output" | "review" | "plan" | "brief";
     content: string;
     artifactsDir: string;
   }): { id: string; filePath: string; sha256: string } {
@@ -1494,8 +1494,9 @@ export class SessionStore {
       }
       if (containsCredential(params.content)) throw new Error("The change contains a credential");
     }
+    // A brief is JSON, which cutting would break. Whoever writes it redacts its texts.
     const safeContent =
-      params.kind === "diff" ? params.content
+      params.kind === "diff" || params.kind === "brief" ? params.content
       : params.kind === "plan" ? redactCredentials(params.content, 64000)
       : redactText(params.content, 64000);
     const digest = createHash("sha256").update(safeContent).digest("hex");

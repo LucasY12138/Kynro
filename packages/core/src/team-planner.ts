@@ -44,6 +44,8 @@ export interface PlanValidationResult {
   waves: string[][];
   mode: "single" | "parallel" | "serial";
   reason?: string;
+  /** The project has no Git repository, or none with a commit. */
+  needsGit?: boolean;
 }
 
 const MAX_ROLE_INSTRUCTIONS = 4000;

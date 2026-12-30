@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -161,15 +162,45 @@ function normalizeRelPath(projectRoot: string, rawPath: string): { ok: true; rel
 
 export class WorkspaceManager {
   readonly projectRoot: string;
-  readonly isGit: boolean;
+  private git: boolean;
   private readonly worktreesDir: string;
   private readonly activeWorktrees = new Map<string, { path: string; baseCommit: string }>();
   private readonly leases = new Map<string, { agentId: string; epoch: number }>();
 
   constructor(projectRoot: string, opts: { worktreesDir?: string } = {}) {
     this.projectRoot = realpathSync(projectRoot);
-    this.isGit = isGitRepository(this.projectRoot);
+    this.git = isGitRepository(this.projectRoot);
     this.worktreesDir = opts.worktreesDir ?? join(this.projectRoot, ".kynro", "worktrees");
+  }
+
+  /** Looks again while there is no repository, because the user may create one at any time. */
+  get isGit(): boolean {
+    this.git ||= isGitRepository(this.projectRoot);
+    return this.git;
+  }
+
+  /**
+   * Makes the project ready for a team: a repository with a first, empty commit. The user's files and index stay
+   * as they are, so nothing is committed on their behalf.
+   */
+  initRepository(): void {
+    const git = (args: string[], opts?: Parameters<typeof runGit>[2]) => {
+      const res = runGit(this.projectRoot, args, opts);
+      if (!res.ok) throw new Error(`Git could not be set up: ${res.stderr}`);
+      return res.stdout.trim();
+    };
+    if (!this.isGit) git(["init", "-q"]);
+    if (!runGit(this.projectRoot, ["rev-parse", "--verify", "-q", "HEAD"]).ok) {
+      const commit = ["commit-tree", git(["mktree"], { input: "" }), "-m", "Initial commit"];
+      const own = runGit(this.projectRoot, commit);
+      // Without a name and email in the Git settings, Kynro signs the empty commit.
+      git(["update-ref", "HEAD", own.ok ? own.stdout.trim() : git(commit, { env: SNAPSHOT_IDENTITY })]);
+    }
+    if (!runGit(this.projectRoot, ["check-ignore", "-q", ".kynro/kynro.db"]).ok) {
+      const exclude = resolve(this.projectRoot, git(["rev-parse", "--git-path", "info/exclude"]));
+      mkdirSync(dirname(exclude), { recursive: true });
+      appendFileSync(exclude, "\n.kynro/\n");
+    }
   }
 
   /**
@@ -261,7 +292,7 @@ export class WorkspaceManager {
     const head = git(["rev-parse", "HEAD"]).trim();
     const list = (args: string[]) => git(args).split("\0").filter(Boolean);
     const usable = (path: string, untracked: boolean) => {
-      if (path.startsWith(".kynro/")) return false;
+      if (path.startsWith(".kynro/") || (untracked && /(^|\/)node_modules\//.test(path))) return false;
       const abs = join(this.projectRoot, path);
       if (isPrivateCredentialPath(abs, path)) return false;
       const stat = lstatSync(abs, { throwIfNoEntry: false });

@@ -67,6 +67,33 @@ export interface MasterReply {
   assumptions?: string[];
 }
 
+/** What the team did about a request, or why it stopped. */
+export interface TeamReport {
+  status: "completed" | "blocked" | "waiting_approval";
+  /** The Master's words. Empty when it could not write them; everything else comes from Kynro's own records. */
+  summary: string;
+  howToRun: string;
+  tasks: Array<{
+    id: string;
+    title: string;
+    owner: string | null;
+    /** Who approved the changes. */
+    reviewer: string | null;
+    files: string[];
+    /** Why the task is not finished. */
+    problem: string | null;
+  }>;
+  files: string[];
+  /** The command that passed, or null when nothing needed tests. */
+  tests: string | null;
+  packages: string[];
+  assumptions: string[];
+  /** What the final review still asks for. */
+  remarks: string;
+  /** The installation that must be approved before the work goes on. */
+  approvalId?: string;
+}
+
 export type TaskStatus =
   | "pending"
   | "queued"
@@ -312,6 +339,7 @@ export type SessionEventType =
   | "approval.invalidated"
   | "usage.updated"
   | "team.updated"
+  | "team.progress"
   | "plan.created"
   | "plan.rejected"
   | "task.assigned"
@@ -382,6 +410,8 @@ export type WorkerMethod =
   | "plan.discard"
   | "plan.show"
   | "team.instruct"
+  | "team.deliver"
+  | "workspace.init"
   | "roles.list"
   | "role.save"
   | "role.remove"

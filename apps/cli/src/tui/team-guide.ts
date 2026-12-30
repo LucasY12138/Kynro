@@ -1,4 +1,4 @@
-import { implementers, memberMode, parseRole, ROLE_MODES, roleNameProblem } from "@kynro/protocol";
+import { implementers, MASTER, memberMode, parseRole, reviewers, ROLE_MODES, roleNameProblem } from "@kynro/protocol";
 import type { MemberMode, ModelInfo, RoleInfo, RoleMode, SessionSnapshot, TaskNode, TeamMember, TeamQuestion } from "@kynro/protocol";
 import type { ProbeResult } from "@kynro/adapters";
 import { agentStatus } from "./navigation.js";
@@ -49,8 +49,6 @@ export interface GuideStep {
   picker: GuidePicker | null;
 }
 
-/** Reviews allowed per task before it must be planned again; see `verifyCrossReview`. */
-const MAX_REVIEW_ROUNDS = 2;
 
 const run = (...commands: string[]): GuideAction => ({ type: "commands", commands });
 const plural = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
@@ -61,29 +59,13 @@ export const LATER: PickerOption<GuideAction> = {
   value: { type: "close" },
 };
 
-/** Best reviewer: never the author; then a reviewer by role, another provider, and whoever has the least to do. */
-export function pickReviewer(
-  task: TaskNode,
-  team: readonly TeamMember[],
-  load: ReadonlyMap<string, number> = new Map(),
-): TeamMember | undefined {
-  const author = task.evidence?.reportedBy ?? task.ownerInstanceId;
-  const provider = team.find((m) => m.instanceId === author)?.provider;
-  const cost = (m: TeamMember) =>
-    (memberMode(m) === "review" ? 0 : 10_000) + (m.provider === provider ? 1000 : 0) + (load.get(m.instanceId) ?? 0);
-  return team
-    .filter((m) => m.instanceId !== author && m.status !== "unavailable")
-    .sort((a, b) => cost(a) - cost(b))[0];
-}
-
-/** One `/review` command per task, spread over the team. Tasks nobody else can review are left out. */
+/** One `/review` command per task, spread over the team. */
 export function reviewCommands(tasks: readonly TaskNode[], team: readonly TeamMember[]): string[] {
   const load = new Map<string, number>();
-  return tasks.flatMap((task) => {
-    const reviewer = pickReviewer(task, team, load);
-    if (!reviewer) return [];
-    load.set(reviewer.instanceId, (load.get(reviewer.instanceId) ?? 0) + 1);
-    return [`/review ${task.id} ${reviewer.instanceId}`];
+  return tasks.map((task) => {
+    const reviewer = reviewers(team, task.evidence?.reportedBy ?? task.ownerInstanceId, load)[0]!;
+    load.set(reviewer, (load.get(reviewer) ?? 0) + 1);
+    return `/review ${task.id} ${reviewer}`;
   });
 }
 
@@ -161,7 +143,10 @@ function memberPicker(
 export function reviewerPicker(task: TaskNode, team: readonly TeamMember[]): GuidePicker {
   const author = task.evidence?.reportedBy ?? task.ownerInstanceId;
   const picker = memberPicker(task, team.filter((m) => m.instanceId !== author), `Who should review ${task.id}?`, "/review");
-  return { ...picker, note: "Approved changes will be applied to your files." };
+  const master: PickerOption<GuideAction> = {
+    label: MASTER, description: "Kynro itself", value: run(`/review ${task.id} ${MASTER}`),
+  };
+  return { ...picker, note: "Approved changes will be applied to your files.", options: [...picker.options, master] };
 }
 
 export function assigneePicker(task: TaskNode, team: readonly TeamMember[]): GuidePicker {
@@ -196,7 +181,8 @@ function feedbackAsk(task: TaskNode): GuideAction {
     placeholder: "Your feedback is sent to the author, then the task runs again",
     then: (text) => run(
       `/chat ${task.ownerInstanceId} Feedback on task ${task.id}: ${text}`,
-      `/run ${task.id}`,
+      // A change that passed its tests would go straight to its review.
+      task.status === "reported" ? `/run ${task.id}` : "/run --all",
     ),
   };
 }
@@ -268,55 +254,43 @@ export function nextStep(
     };
     return {
       hint: `review ${plural(reported.length, "task")}`,
-      command: reviews[0] ?? "/dev",
+      command: reviews[0]!,
       picker: {
         title: `${plural(reported.length, "task")} passed tests. Review now?`,
         note: "Review applies approved changes to your files. Nothing is committed.",
-        options: reviews.length > 0
-          ? [
-              {
-                label: reported.length === 1 ? "Review and apply" : "Review and apply all",
-                description: pairs,
-                value: { type: "commands", commands: reviews, keepGoing: true },
-              },
-              viewDiff(reported),
-              {
-                label: "Choose the reviewer",
-                value: forTask(reported, "Which task?", (t) => ({ type: "pick", picker: reviewerPicker(t, team) })),
-              },
-              redo,
-              LATER,
-            ]
-          : [
-              { label: "Add a reviewer", description: "Authors cannot review their own work", value: { type: "team" } },
-              viewDiff(reported),
-              redo,
-              LATER,
-            ],
+        options: [
+          {
+            label: reported.length === 1 ? "Review and apply" : "Review and apply all",
+            description: pairs,
+            value: { type: "commands", commands: reviews, keepGoing: true },
+          },
+          viewDiff(reported),
+          {
+            label: "Choose the reviewer",
+            value: forTask(reported, "Which task?", (t) => ({ type: "pick", picker: reviewerPicker(t, team) })),
+          },
+          redo,
+          LATER,
+        ],
       },
     };
   }
 
   if (returned.length > 0) {
     const task = returned[0]!;
-    const canRework = task.reviewRound < MAX_REVIEW_ROUNDS;
     return {
       hint: `${task.id} needs changes`,
-      command: canRework ? `/run ${task.id}` : "/plan --auto <goal>",
+      command: "/run --all",
       picker: {
         title: `The reviewer asked for changes to ${task.id}`,
-        note: canRework ? "This task was not applied." : "This task ran out of reviews. Plan it again.",
+        note: "This task was not applied.",
         options: [
-          ...(canRework
-            ? [
-                {
-                  label: "Let the author fix it",
-                  description: `Send the comments to ${task.ownerInstanceId} and run again`,
-                  value: { type: "commands", commands: [`/run ${task.id}`] } as const,
-                },
-                { label: "Add my own feedback", description: "Instead of the reviewer's", value: feedbackAsk(task) },
-              ]
-            : []),
+          {
+            label: "Let the author fix it",
+            description: `${task.ownerInstanceId} gets the comments and tries again`,
+            value: run("/run --all"),
+          },
+          { label: "Add my own feedback", description: "Then try again", value: feedbackAsk(task) },
           viewDiff([task]),
           change,
           discard,
@@ -329,14 +303,15 @@ export function nextStep(
   if (failed.length > 0) {
     return {
       hint: `retry ${plural(failed.length, "task")}`,
-      command: `/run ${failed[0]!.id}`,
+      command: "/run --all",
       picker: {
         title: `${plural(failed.length, "task")} did not finish: ${failed.map((t) => t.id).join(", ")}`,
         note: "Check the error above. Failed tasks were not applied.",
         options: [
           {
             label: "Try again",
-            value: { type: "commands", commands: failed.map((t) => `/run ${t.id}`), keepGoing: true },
+            description: "The authors get the reasons",
+            value: run("/run --all"),
           },
           {
             label: "Explain what to fix",
@@ -351,15 +326,6 @@ export function nextStep(
                     type: "pick",
                     picker: assigneePicker(t, team.filter((m) => m.instanceId !== t.ownerInstanceId)),
                   })),
-                },
-              ]
-            : []),
-          ...(ready.length > 0
-            ? [
-                {
-                  label: "Continue with other tasks",
-                  description: ready.map((t) => t.id).join(", "),
-                  value: { type: "commands", commands: ["/run --ready"] } as const,
                 },
               ]
             : []),
@@ -395,16 +361,16 @@ export function nextStep(
         : {
             label: verified.size > 0 ? "Run the next tasks" : "Run the plan",
             description: ready.map((t) => `${t.id} (${t.ownerInstanceId})`).join(", "),
-            value: { type: "commands", commands: ["/run --ready"] },
+            value: run("/run --all"),
           };
     return {
       hint: `run ${plural(ready.length, "task")}`,
-      command: bare ? `/run ${bare.id} <files>` : "/run --ready",
+      command: bare ? `/run ${bare.id} <files>` : "/run --all",
       picker: {
         title: verified.size > 0
           ? `${verified.size} of ${tasks.length} tasks done. Continue?`
           : `The plan has ${plural(tasks.length, "task")}. Run it?`,
-        note: "Work runs in isolated copies. Review before applying to your files.",
+        note: "Changes are tested and reviewed before they reach your files.",
         options: [
           start,
           view,
@@ -436,7 +402,6 @@ export function nextStep(
           viewDiff(tasks),
           {
             label: "Give the team another goal",
-            description: "Commit first if it touches the same files",
             value: goalAsk(),
           },
         ],
@@ -445,6 +410,21 @@ export function nextStep(
     };
   }
   return null;
+}
+
+/** Offers to set up Git, which the team needs, and then carries on with `goal`. */
+export function gitPicker(goal: string | null): GuidePicker {
+  return {
+    title: "The team needs Git to work on this project",
+    note: "Kynro runs git init and makes an empty first commit. Your own files are not committed.",
+    options: [
+      {
+        label: "Set up Git here",
+        value: run("/dev --init-git", ...(goal ? [`/plan --auto ${goal}`] : [])),
+      },
+      LATER,
+    ],
+  };
 }
 
 export function planFailedPicker(goal: string): GuidePicker {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentAdapter, AdapterRegistry } from "@kynro/adapters";
 import { randomUUID } from "node:crypto";
-import { answersText, implementers, memberDuties, memberMode, NO_IMPLEMENTER, questionsText, type MasterReply, type SessionEventType, type TaskDetail, type TaskNode, type TeamQuestion } from "@kynro/protocol";
+import { answersText, implementers, MASTER, memberDuties, memberMode, NO_IMPLEMENTER, questionsText, type MasterReply, type SessionEventType, type TaskDetail, type TaskNode, type TeamQuestion, type TeamReport } from "@kynro/protocol";
 import { PolicyEngine } from "@kynro/policy";
 import type { SessionStore } from "@kynro/store";
 import { containsCredential, redactCredentials } from "@kynro/store";
@@ -24,20 +24,24 @@ const MEMBER_TIMEOUT_MS = 10 * 60_000;
 const MAX_SPEC_CHARS = 20_000;
 /** How much of a failed test run its author is shown. The end says what failed. */
 const MAX_FEEDBACK_CHARS = 8000;
+/** File contents given to the final review. Longer files can still be read from the copy of the project. */
+const MAX_FINAL_REVIEW_CHARS = 200_000;
 
 const planInstructions = (tests: string) => [
   "You are in plan mode. Read the files in the current directory to understand the project before planning.",
   "Do not create, edit or delete files, and do not run commands that change anything.",
   "Other agents will implement the plan. They cannot see the project: each one receives only the plan, its own task and the current contents of the files in claimedPaths. Write everything they need to know into the plan.",
   "",
-  'Return only JSON: {"plan": "...", "tasks": [{"id", "title", "description", "ownerInstanceId", "dependsOn", "claimedPaths"}]}.',
+  'Return only JSON: {"plan": "...", "tasks": [{"id", "title", "description", "ownerInstanceId", "dependsOn", "claimedPaths"}], "dependencies": [], "devDependencies": []}.',
   "plan: Markdown with the sections Goal, Current state, Approach, Interfaces (exact signatures, data shapes and error behavior shared between tasks), Testing, and Risks.",
   "title: one short line. id: letters, digits, - and _ only, and none of finishedTasks.",
   "description: Markdown with the exact steps for each file, the relevant existing code and conventions, signatures, edge cases, the tests to write, and acceptance criteria.",
   "ownerInstanceId: the one of members whose duties fit the task best. dependsOn: task ids. claimedPaths: every file the task creates or changes, tests included, relative to the project root.",
   "A task also receives the finished files of the tasks it depends on. When there is a designer and the goal has a user interface, start with a design task that writes files such as docs/design.md, and make the tasks that build it depend on that task.",
   "Tasks that can run at the same time must not share files. Prefer independent tasks, and as few as the goal needs.",
-  `After each task the whole suite runs with \`${tests}\`, without network access${tests === "npm test" ? "" : " or writing files"}. Packages in node_modules can be used. The suite must pass before later tasks exist, so give each task its own tests.`,
+  `After each task the whole suite runs with \`${tests}\`, without network access${tests === "npm test" ? "" : ", files to write, other processes or native addons"}. Packages in node_modules can be used. The suite must pass before later tasks exist, so give each task its own tests.`,
+  'dependencies and devDependencies: npm packages to add that package.json does not list yet, such as "express" or "ws@8". The user approves them, and they are installed before the first task, so no task installs them. Use none when Node.js itself is enough. When packages are added and .gitignore does not list node_modules, have a task add it.',
+  "When finalReview is present, goal has already been carried out and finalReview says what is wrong with the result. Plan only what corrects it.",
   "When previousPlan is present, revise it as the goal asks. When draft and comments are present, return the draft with the comments that are right worked in.",
 ].join("\n");
 
@@ -50,13 +54,11 @@ const COMMENT_INSTRUCTIONS = [
 /** Files listed for an agent that cannot open them. */
 const MAX_LISTED_FILES = 500;
 
-/** The Master takes part in team work without being a member of the team. */
-const MASTER = "master";
 const MAX_CONVERSATION = 10;
 /** Times the Master may ask about one request before it has to decide by itself. */
 const MAX_QUESTION_ROUNDS = 2;
 /** Files that need no tests of their own, such as a designer's. */
-const DESIGN_FILE = /\.(md|css|svg|html)$/i;
+export const DESIGN_FILE = /\.(md|css|svg|html)$/i;
 
 const MASTER_INSTRUCTIONS = [
   "You are the Master of a team of agents. The user talks only to you, and you hand the work to the team. You never write code or change files yourself.",
@@ -67,15 +69,50 @@ const MASTER_INSTRUCTIONS = [
   '{"action": "ask", "message": "...", "questions": [{"question": "...", "options": [{"label": "...", "description": "..."}]}]}',
   '{"action": "delegate", "message": "...", "goal": "...", "assumptions": ["..."]}',
   "answer: for questions and conversation that change no files.",
-  "delegate: for everything that creates or changes files. A plan is made from goal, and the user approves it before any task runs.",
+  "delegate: for everything that creates or changes files. A plan is made from goal, and the team carries it out, tests it, reviews it and reports to the user.",
   "ask: before delegating, and only when a decision is missing that the project and conversation do not settle, that leads to a materially different result, and that is hard to change later. Which database a new chat app should use is such a decision; names, colors and libraries that are easy to swap are not. Ask everything at once: 1 to 3 questions with 2 to 4 distinct options each. Put the option you recommend first, and say why in at most 15 words of description.",
   "assumptions: short notes on what you decided yourself and the user may want to know. Leave it out when there is nothing worth saying.",
   "goal: a complete brief for the planner, who sees neither this conversation nor the user's words: what the user wants, constraints, earlier decisions, and which roles should do which part. Do not invent requirements.",
   "A new plan replaces every task that is not verified. When the user wants to change unfinished tasks, describe the whole goal again with the change.",
   "message: a short reply to the user. When delegating, say who will do what.",
   "Write message, questions, options and assumptions in the user's language.",
-  "You cannot start or review tasks. The user does that from the menu, or with /tasks.",
+  "Tasks run and are reviewed without you. When a task did not finish, the user can continue it with /tasks, or tell you what to change.",
 ].join("\n");
+
+const FINAL_REVIEW_INSTRUCTIONS = [
+  "Every task for request is finished and applied. Check the result as a whole: what the request asks for and is missing, parts that do not fit together, and errors that were not visible in the single changes, which are in files.",
+  "The current directory is a copy of the finished project. Read what you need, but do not change anything.",
+  'Return only JSON: {"verdict": "approved" or "changes_requested", "comments": "..."}. Ask for changes only when something the request needs is wrong or missing, not for matters of taste, and say exactly what to correct.',
+].join("\n");
+
+const REPORT_INSTRUCTIONS = [
+  "Your team has finished request. Tell the user what they have now. The current directory is a copy of the finished project. Read what you need, but do not change anything.",
+  'Return only JSON: {"summary": "...", "howToRun": "..."}, written in the language of the user\'s messages.',
+  "summary: at most 5 short sentences or list items in Markdown about what works now and what the user should know. Leave out tasks, agents, tests and file lists, which are shown below it.",
+  "howToRun: Markdown with the exact commands to start or try the result, or an empty string when there is nothing to run.",
+].join("\n");
+
+/** What the user asked for and what the plan needs, kept with the plan. */
+export interface Brief {
+  goal: string;
+  assumptions: string[];
+  /** Ids of the plan's tasks. */
+  tasks: string[];
+  dependencies: string[];
+  devDependencies: string[];
+  /** Set once the final review has led to corrections. */
+  corrected?: boolean;
+}
+
+export interface TaskResult {
+  id: string;
+  ok: boolean;
+  output: string;
+  testsFailed?: boolean;
+}
+
+/** The project has moved on since a change was made, so the change must be made again. */
+export class OutdatedCandidate extends Error {}
 
 interface Candidate {
   baseline: WorkspaceBaseline;
@@ -128,6 +165,16 @@ export class TeamExecution {
     this.operations.abort();
     this.operations = new AbortController();
     await Promise.allSettled([...this.active].map((adapter) => adapter.close()));
+  }
+
+  /** Tells the user how the work is going. */
+  progress(text: string): void {
+    this.emitEvent?.("team.progress", MASTER, { text }, { persist: true });
+  }
+
+  /** Throws when the user cancelled, or when the session may not go on for another reason. */
+  assertActive(): void {
+    this.snapshot();
   }
 
   private snapshot() {
@@ -338,9 +385,19 @@ export class TeamExecution {
     await Promise.allSettled([...this.active].map((adapter) => adapter.close()));
   }
 
-  async plan(goal: string): Promise<PlanValidationResult> {
+  async plan(
+    goal: string,
+    opts: { assumptions?: readonly string[]; corrects?: { brief: Brief; finalReview: string } } = {},
+  ): Promise<PlanValidationResult> {
+    const { corrects } = opts;
     const snap = this.snapshot();
     if (snap.team.length === 0) throw new Error("Form a team with /dev first");
+    if (!this.workspace.canRunParallelWorktrees().ok) {
+      return {
+        ok: false, tasks: [], waves: [], mode: "single", needsGit: true,
+        reason: "The team needs Git to work on files. Set it up with /dev --init-git.",
+      };
+    }
     const planners = snap.team.filter(
       (m) => memberMode(m) === "plan" && m.capabilities.canReadProject !== false && m.status !== "unavailable",
     );
@@ -352,6 +409,7 @@ export class TeamExecution {
     const unstarted = tasks.filter((t) => ["pending", "queued", "failed", "paused"].includes(t.status));
     const input = {
       goal,
+      ...(corrects ? { finalReview: corrects.finalReview } : {}),
       members: able.map((m) => ({ instanceId: m.instanceId, role: m.role, duties: memberDuties(m).summary })),
       finishedTasks: tasks.filter((t) => t.status === "verified").map((t) => t.id),
       ...(unstarted.length > 0
@@ -379,6 +437,8 @@ export class TeamExecution {
       return {
         overview: typeof reply.plan === "string" ? reply.plan.trim() : "",
         tasks: readTasks(reply.tasks, able.map((m) => m.instanceId)),
+        dependencies: readPackages(reply.dependencies),
+        devDependencies: readPackages(reply.devDependencies),
       };
     };
 
@@ -398,10 +458,84 @@ export class TeamExecution {
         sessionId: this.sessionId,
         kind: "plan",
         content: plan.overview,
-        artifactsDir: join(this.workspace.projectRoot, ".kynro", "artifacts"),
+        artifactsDir: this.artifactsDir,
+      });
+      const { brief } = corrects ?? {};
+      this.saveBrief({
+        goal,
+        assumptions: [...(brief?.assumptions ?? opts.assumptions ?? [])],
+        tasks: [...new Set([...(brief?.tasks ?? []), ...plan.tasks.map((t) => t.id)])],
+        dependencies: [...new Set([...(brief?.dependencies ?? []), ...plan.dependencies])],
+        devDependencies: [...new Set([...(brief?.devDependencies ?? []), ...plan.devDependencies])],
+        ...(corrects ? { corrected: true } : {}),
       });
     }
     return result;
+  }
+
+  private get artifactsDir(): string {
+    return join(this.workspace.projectRoot, ".kynro", "artifacts");
+  }
+
+  private saveBrief(brief: Brief): void {
+    const content = JSON.stringify(brief, (_key, value) =>
+      typeof value === "string" ? redactCredentials(value, MAX_SPEC_CHARS) : value,
+    );
+    this.store.saveArtifact({ sessionId: this.sessionId, kind: "brief", content, artifactsDir: this.artifactsDir });
+  }
+
+  /** The request behind the current plan. Tasks the user typed have none. */
+  brief(): Brief | null {
+    const saved = this.store.latestArtifact(this.sessionId, "brief");
+    return saved ? (JSON.parse(saved) as Brief) : null;
+  }
+
+  /** Plans what the final review found, on top of the finished tasks. */
+  async planCorrections(brief: Brief, finalReview: string): Promise<Brief> {
+    const result = await this.plan(brief.goal, { corrects: { brief, finalReview } });
+    if (!result.ok) throw new Error(result.reason);
+    return this.brief()!;
+  }
+
+  /** Checks the finished work against the request. Returns what is wrong, or an empty string. */
+  async reviewResult(reviewer: string, brief: Brief): Promise<string> {
+    const paths = new Set(
+      this.planner.listTasks().filter((t) => brief.tasks.includes(t.id)).flatMap((t) => this.changedPaths(t)),
+    );
+    let room = MAX_FINAL_REVIEW_CHARS;
+    const files = [...paths].map((path) => {
+      const file = join(this.workspace.projectRoot, path);
+      const content = existsSync(file) ? readFileSync(file, "utf8") : null;
+      if (content && content.length > room) return { path, omitted: "too long to include" };
+      room -= content?.length ?? 0;
+      return { path, content };
+    });
+    const response = await this.withProjectCopy((copy) =>
+      this.ask(
+        reviewer,
+        `${FINAL_REVIEW_INSTRUCTIONS}\n${JSON.stringify({ request: brief.goal, assumptions: brief.assumptions, files })}`,
+        { phase: "reviewing", detail: "Checking the whole result" },
+        copy,
+      ),
+    );
+    const { verdict, comments } = parseAgentJson(response);
+    if (verdict === "approved") return "";
+    if (typeof comments !== "string" || !comments.trim()) throw new Error("The review has no comments");
+    return comments.trim();
+  }
+
+  /** Has the Master describe the finished work to the user. */
+  async describeResult(request: string, report: TeamReport): Promise<Pick<TeamReport, "summary" | "howToRun">> {
+    const { files, packages, assumptions, remarks } = report;
+    const input = { request, messages: this.conversation.map((c) => c.user), finished: { files, packages, assumptions, remarks } };
+    const response = await this.withProjectCopy((copy) =>
+      this.ask(MASTER, `${REPORT_INSTRUCTIONS}\n${JSON.stringify(input)}`, { phase: "reporting", detail: "Writing the report" }, copy),
+    );
+    const { summary, howToRun } = parseAgentJson(response);
+    return {
+      summary: typeof summary === "string" ? summary.trim() : "",
+      howToRun: typeof howToRun === "string" ? howToRun.trim() : "",
+    };
   }
 
   /** Asks the other planners about a plan. One that cannot answer does not hold up the rest. */
@@ -475,6 +609,16 @@ export class TeamExecution {
     return (JSON.parse(this.store.readArtifact(this.sessionId, artifactId)) as Candidate).diff.changes;
   }
 
+  changedPaths(task: TaskNode): string[] {
+    return this.changesOf(task.evidence?.diffArtifactId).map((change) => change.path);
+  }
+
+  /** Has the author make a change again, because the project moved on. */
+  sendBack(taskId: string, reason: string): void {
+    this.errors.set(taskId, reason);
+    this.store.updateTask(taskId, { status: "failed" }, this.sessionId);
+  }
+
   /** What the planner wrote about a task. Tasks the user typed have no specification. */
   private specOf(task: { description?: string }): { specification?: string; plan?: string } {
     return task.description ? { specification: task.description, plan: this.currentPlan() } : {};
@@ -491,7 +635,8 @@ export class TeamExecution {
       ...(!evidence.testsPassed && evidence.testOutputArtifactId
         ? { failedTests: this.store.readArtifact(this.sessionId, evidence.testOutputArtifactId).slice(-MAX_FEEDBACK_CHARS) }
         : {}),
-      ...(review ? { review: review.comments } : {}),
+      ...(review && review.verdict !== "approved" ? { review: review.comments } : {}),
+      ...(error ? { error } : {}),
     };
   }
 
@@ -503,32 +648,34 @@ export class TeamExecution {
   async runReady() {
     const ready = this.planner.getReadyTasks();
     if (!ready.length) throw new Error("No ready tasks");
-    const groups = new Map<string, string[]>();
-    for (const task of ready) {
-      if (!task.ownerInstanceId || !task.claimedPaths.length)
-        throw new Error("Ready tasks need owners and target files");
-      const group = groups.get(task.ownerInstanceId) ?? [];
-      group.push(task.id);
-      groups.set(task.ownerInstanceId, group);
+    if (ready.some((task) => !task.ownerInstanceId || !task.claimedPaths.length)) {
+      throw new Error("Ready tasks need owners and target files");
     }
+    const results = await this.runAll(ready);
+    return {
+      ok: results.every((result) => result.ok),
+      output: results.map((result) => result.output).join("\n"),
+    };
+  }
+
+  /** Runs tasks at the same time, except those of the same member, which run one after the other. */
+  async runAll(tasks: readonly TaskNode[]): Promise<TaskResult[]> {
+    const owners = [...new Set(tasks.map((task) => task.ownerInstanceId))];
     const batches = await Promise.all(
-      [...groups.values()].map(async (ids) => {
-        const results = [];
-        for (const id of ids) {
+      owners.map(async (owner) => {
+        const results: TaskResult[] = [];
+        for (const { id } of tasks.filter((task) => task.ownerInstanceId === owner)) {
           try {
-            results.push(await this.run(id, []));
+            const { ok, output } = await this.run(id, []);
+            results.push({ id, ok, output, ...(ok ? {} : { testsFailed: true }) });
           } catch (error) {
-            results.push({ ok: false, output: `${id}: ${(error as Error).message}` });
+            results.push({ id, ok: false, output: `${id}: ${(error as Error).message}` });
           }
         }
         return results;
       }),
     );
-    const results = batches.flat();
-    return {
-      ok: results.every((result) => result.ok),
-      output: results.map((result) => result.output).join("\n"),
-    };
+    return batches.flat();
   }
 
   show(taskId: string): TaskDetail {
@@ -711,7 +858,7 @@ export class TeamExecution {
     if (candidate.author === reviewer) throw new Error("Self-review forbidden");
     const { diff, author, baseline } = candidate;
     if (this.snapshot().masterEpoch !== candidate.epoch)
-      throw new Error("Stale candidate after Master switch");
+      throw new OutdatedCandidate("Stale candidate after Master switch");
     const response = await this.ask(
       reviewer,
       [
@@ -739,8 +886,13 @@ export class TeamExecution {
     ) {
       throw new Error("Invalid review or stale diff hash");
     }
-    const checked = await this.verify(candidate);
-    if (!checked.ok) throw new Error("Candidate tests failed during review");
+    let checked: Awaited<ReturnType<TeamExecution["verify"]>>;
+    try {
+      checked = await this.verify(candidate);
+    } catch (error) {
+      throw new OutdatedCandidate((error as Error).message);
+    }
+    if (!checked.ok) throw new OutdatedCandidate("The tests fail together with the changes made in the meantime");
     const task = this.planner.listTasks().find((t) => t.id === taskId);
     if (
       this.snapshot().masterEpoch !== candidate.epoch ||
@@ -759,7 +911,7 @@ export class TeamExecution {
       apply: () => {
         const journalPath = join(this.workspace.projectRoot, ".kynro", "apply", diff.diffHash + ".json");
         const applied = this.workspace.apply(diff.changes, baseline, { journalPath });
-        if (!applied.ok) throw new Error(applied.reason);
+        if (!applied.ok) throw new OutdatedCandidate(applied.reason);
       },
     });
     return {
@@ -779,6 +931,12 @@ function describeProject(copy: string): string {
     `You cannot open files, whatever is said below. The project has these files:\n${files.slice(0, MAX_LISTED_FILES).join("\n") || "(none)"}${more}`,
     ...(existsSync(manifest) ? [`package.json:\n${readFileSync(manifest, "utf8").slice(0, 4000)}`] : []),
   ].join("\n");
+}
+
+/** Names of packages in the npm registry, with an optional version. Nothing that npm could take for an option, a path or a URL. */
+function readPackages(raw: unknown): string[] {
+  const valid = /^(@[a-z0-9~][\w.~-]*\/)?[a-z0-9~][\w.~-]*(@[\w.^~+-]+)?$/i;
+  return (Array.isArray(raw) ? raw : []).filter((name): name is string => typeof name === "string" && valid.test(name)).slice(0, 30);
 }
 
 /** Checks the tasks a planner proposed. Tasks given to someone who does not implement are shared out instead. */

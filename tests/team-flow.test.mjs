@@ -343,6 +343,7 @@ test("the Master delegates to a designer and a role the user created", async (t)
 
   // No planner on the team: the Master writes the plan. The reviewer by custom role takes no tasks.
   await cli.executeInput("/dev codex:designer codex:動畫師 codex:critic");
+  await cli.executeInput("/settings confirm-plan on");
   const asked = await cli.executeInput("Make a page");
   assert.match(asked.output, /\[master\] The designer starts[\s\S]*Plan validated/);
   assert.equal(asked.goal, "Brief: Make a page");

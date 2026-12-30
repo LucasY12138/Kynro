@@ -14,6 +14,7 @@ class Session:
         env = {**os.environ, "TERM": "xterm-256color"}
         for key in ("ZELLIJ", "KYNRO_ALT_SCREEN", "KYNRO_MOUSE", "NO_COLOR"): env.pop(key, None)
         if scenario == "palette": env["NO_COLOR"] = "1"
+        env["PATH"] = f"{tools}:{env['PATH']}"
         self.proc = subprocess.Popen([node, fixture, root, *args], stdin=slave, stdout=slave, stderr=slave,
                                      env=env, start_new_session=True)
         atexit.register(self.proc.terminate)
@@ -52,7 +53,14 @@ class Session:
         for mode in (b"\x1b[?2004l", b"\x1b[?1000l", b"\x1b[?1006l", b"\x1b[?25h", b"\x1b[?7h"): assert mode in tail, mode
         assert termios.tcgetattr(self.slave)[3] == self.before[3], "terminal still in raw mode"
 
-with tempfile.TemporaryDirectory(dir="/tmp") as root:
+# Stands in for npm, so that installing needs no network.
+FAKE_NPM = """#!/bin/sh
+echo '{"dependencies":{"left-lib":"1.0.0"}}' > package.json
+echo added left-lib
+"""
+
+with tempfile.TemporaryDirectory(dir="/tmp") as root, tempfile.TemporaryDirectory(dir="/tmp") as tools:
+    pathlib.Path(tools, "npm").write_text(FAKE_NPM); os.chmod(pathlib.Path(tools, "npm"), 0o755)
     if scenario == "inline":
         s = Session(root, "--no-alt-screen")
         s.expect(b"KYNRO")
@@ -79,7 +87,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
         s.expect(b"Describe a task")
         assert s.out.index(ENTER) < s.out.index(b"KYNRO")
         s.expect(b"64% left")
-        if scenario in ("team", "plan", "questions"):
+        if scenario in ("team", "plan", "questions", "deliver"):
             git = lambda *a: subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], check=True, capture_output=True)
             git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "x")
             s.send(b"/quit\r"); s.finish(); s = Session(root); s.expect(b"64% left")  # reopen as a Git project
@@ -187,6 +195,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
         elif scenario == "plan":
             mark = s.send(b"/dev codex:planner agy:implementer codex:reviewer\r"); s.expect(b"What should the Master have the team do?", mark)
             choose(b"\x1b", b"Describe a task")
+            mark = s.send(b"/settings confirm-plan on\r"); s.expect(b"confirmPlan = true", mark)
             mark = s.send(b"/plan\r"); s.expect(b"What should the Master have the team do?", mark)
             mark = choose(b"make two files\r", b"The plan has 2 tasks. Run it?")
             assert b"The planner starts now" in s.out[mark:], "the Master hands the request to the planner"
@@ -197,15 +206,19 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             choose(b"3", b"What should change in the plan?")
             choose(b"\x1b", b"next: run 1 task")
             mark = s.send(b"/plan --auto two files\r"); s.expect(b"The plan has 2 tasks. Run it?", mark)
-            choose(b"1", b"2 tasks passed tests. Review now?")
+            # Every step can still be taken by hand.
+            choose(b"\x1b", b"next: run 2 tasks")
+            mark = s.send(b"/run --ready\r"); s.expect(b"2 tasks passed tests. Review now?", mark)
             assert not exists("a.mjs"), "running must not touch the project"
             choose(b"2", b"+export default 1;")
             choose(b"1", b"The reviewer asked for changes to b")
             assert exists("a.mjs") and not exists("b.mjs")
-            choose(b"1", b"1 task passed tests. Review now?")
-            mark = choose(b"1", b"All 2 tasks verified and applied")
-            assert b"reviewed and applied" in s.out[mark:] and b"b.mjs" in s.out[mark:]
+            # From here the team finishes by itself.
+            mark = choose(b"1", "✓ Done".encode())
+            assert "✓ b · reviewed by codex#2 and applied".encode() in s.out[mark:]
+            s.expect(b"The changes are in your files, not committed", mark)
             assert exists("b.mjs")
+            mark = s.send(b"/tasks\r"); s.expect(b"All 2 tasks verified and applied", mark)
             # Typing a request leaves the menu and keeps the text.
             choose(b"hello there", b"hello there")
             mark = s.send(b"\r"); s.expect(b"Hello from the Master", mark)
@@ -220,9 +233,23 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             choose(b"2", b"Who can sign in?"); choose(b"\x1b", b"Which database should it use?")
             # Typing starts an answer in the user's own words.
             choose(b"MySQL", b"MySQL"); choose(b"\r", b"Who can sign in?")
-            mark = choose(b"1", b"The plan has 2 tasks. Run it?")
+            mark = choose(b"1", "✓ Done".encode())
             s.expect("Which database should it use? → MySQL".encode(), mark); s.expect("Who can sign in? → Anyone".encode(), mark)
-            choose(b"\x1b", b"next: run 2 tasks")
+            s.send(b"/quit\r"); assert s.finish() == 0
+        elif scenario == "deliver":
+            mark = s.send(b"/dev codex:planner agy:implementer codex:reviewer\r"); s.expect(b"What should the Master have the team do?", mark)
+            # One request leads to a question about the installation, and then to the report.
+            mark = choose(b"two files with a package\r", b"npm install --prefix . left-lib"); s.expect(b"Waiting for your approval", mark)
+            assert not exists("a.mjs")
+            mark = choose(b"n", b"The team cannot start without these packages")
+            s.expect(b"The plan has 2 tasks. Run it?", mark)
+            choose(b"1", b"npm install --prefix . left-lib"); mark = choose(b"y", b"added left-lib")
+            s.expect("↻ b · codex#2 asked for changes: Rename it · attempt 2 of 3".encode(), mark)
+            s.expect("✓ Done".encode(), mark); s.expect(b"Both files export the number", mark)
+            s.expect(b"How to run it", mark); s.expect(b"The changes are in your files, not committed", mark)
+            assert exists("a.mjs") and exists("b.mjs")
+            # No menu is in the way of the next request.
+            mark = s.send(b"hello\r"); s.expect(b"Hello from the Master", mark)
             s.send(b"/quit\r"); assert s.finish() == 0
         elif scenario == "roles":
             # A role made here can be given to a member of a team built role by role.
@@ -240,8 +267,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as root:
             choose(b"codex", b"clear filter"); choose(b"\r", b"Member 3: which role?")
             choose(b"db admin", b'Create role "db-admin"'); choose(b"\r", b"How should the db-admin work?")
             mark = choose(b"2", b"Member 4: which agent and model?"); assert b"Saved role db-admin (review)" in s.out[mark:]
-            mark = choose(b"\r", b"What should the Master have the team do?")
+            mark = choose(b"\r", b"The team needs Git to work on this project")
             assert b"/dev codex:writer agy:backend:plan codex:db-admin" in s.out[mark:]
+            choose(b"1", b"What should the Master have the team do?")
+            assert pathlib.Path(root, ".git", "HEAD").exists()
             mark = s.send(b"/team\r"); s.expect(b"Which member do you want to change?", mark)
             choose(b"2", b"Change agy#1"); choose(b"3", b"agy#1 works normally as backend")
             s.send(b"/quit\r"); assert s.finish() == 0

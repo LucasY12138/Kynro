@@ -73,3 +73,26 @@ export const NO_IMPLEMENTER =
 export function implementers<T extends RoleHolder>(team: readonly T[]): T[] {
   return team.filter((m) => !["plan", "review"].includes(memberMode(m)));
 }
+
+/** The Master takes part in team work without being a member of the team. */
+export const MASTER = "master";
+/** Reviews a task may have before the user has to decide. */
+export const MAX_REVIEW_ROUNDS = 3;
+
+/**
+ * Who can check the work of `author`, best first: reviewers, then members that do whatever is needed. Another
+ * provider is less likely to share the author's blind spots. The Master is always there as the last one.
+ */
+export function reviewers(
+  team: ReadonlyArray<RoleHolder & { instanceId: string; provider: string; status?: string }>,
+  author: string | null,
+  load: ReadonlyMap<string, number> = new Map(),
+): string[] {
+  const provider = team.find((m) => m.instanceId === author)?.provider;
+  const cost = (m: (typeof team)[number]) =>
+    (memberMode(m) === "review" ? 0 : 10_000) + (m.provider === provider ? 1000 : 0) + (load.get(m.instanceId) ?? 0);
+  const able = team.filter(
+    (m) => m.instanceId !== author && m.status !== "unavailable" && ["review", "flexible"].includes(memberMode(m)),
+  );
+  return [...able.sort((a, b) => cost(a) - cost(b)).map((m) => m.instanceId), MASTER];
+}

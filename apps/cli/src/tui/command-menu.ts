@@ -24,7 +24,7 @@ export const COMMANDS: readonly CommandInfo[] = [
   { name: "/plan", args: "[--auto <goal> | --show]", description: "Plan a change", aliases: ["goal"], section: "Multi-Agent Dev Team" },
   { name: "/assign", args: "[taskId instanceId]", description: "Assign a task and reserve its files", section: "Multi-Agent Dev Team" },
   { name: "/tasks", args: "", description: "View progress and next steps", aliases: ["progress"], section: "Multi-Agent Dev Team" },
-  { name: "/run", args: "[--ready | <taskId>]", description: "Run tasks in isolated copies", aliases: ["execute"], section: "Multi-Agent Dev Team" },
+  { name: "/run", args: "[--all | --ready | <taskId>]", description: "Continue the plan, or run single tasks", aliases: ["execute"], section: "Multi-Agent Dev Team" },
   { name: "/review", args: "[taskId reviewerId]", description: "Review and apply changes", aliases: ["diff"], section: "Multi-Agent Dev Team" },
   { name: "/chat", args: "<instanceId> <message>", description: "Message one team member", section: "Multi-Agent Dev Team" },
   { name: "/broadcast", args: "<message>", description: "Message the whole team", section: "Multi-Agent Dev Team" },

@@ -14,6 +14,7 @@ test("the Master asks with options, and decides by itself after two rounds", asy
     return reply(input);
   });
   await cli.executeInput("/dev codex:implementer");
+  await cli.executeInput("/settings confirm-plan on");
 
   reply = () => ask(database, { question: "Only one choice?", options: ["Yes"] }, null, database, database);
   const first = await cli.executeInput("Build a chat app");

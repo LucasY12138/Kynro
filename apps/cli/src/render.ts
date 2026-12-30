@@ -1,11 +1,13 @@
-import type {
-  ApprovalRecord,
-  MessageReceipt,
-  SessionSnapshot,
-  TaskNode,
-  TeamMember,
-  TurnSummary,
-  UsageReading,
+import {
+  MASTER,
+  type ApprovalRecord,
+  type MessageReceipt,
+  type SessionSnapshot,
+  type TaskNode,
+  type TeamMember,
+  type TeamReport,
+  type TurnSummary,
+  type UsageReading,
 } from "@kynro/protocol";
 import type { ProbeResult } from "@kynro/adapters";
 import {
@@ -134,6 +136,7 @@ export function renderHelp(opts?: RenderOptions): string {
     "  /connect [provider]               Show official login instructions and re-check status",
     "  /model [provider[/model]]         Show capabilities or switch active Master (preflight checked)",
     "  /dev [provider[/model][:role] ...] Probe and launch isolated multi-agent team",
+    "  /dev --init-git                   Set up Git with an empty first commit, which teams need",
     "  /agents                           List active team members, instance IDs, roles, and worktrees",
     "  /team model <instanceId> <model>  Update a member's model (or 'default')",
     "  /team role <instanceId> <role>    Update a member's role (planner/implementer/reviewer/...)",
@@ -145,6 +148,7 @@ export function renderHelp(opts?: RenderOptions): string {
     "  /plan --auto <goal>               Write a plan directly, without the Master",
     "  /plan --show                      Show the full plan with every task's specification",
     "  /plan --discard                   Drop every task that is not verified",
+    "  /run --all                        Run, review and apply everything that is planned, then report",
     "  /run --ready                      Run ready tasks in parallel across team members",
     "  /assign <taskId> <instanceId>     Assign task and reserve file leases",
     "  /tasks                            Show task DAG, dependencies, owners, status, and evidence",
@@ -161,10 +165,11 @@ export function renderHelp(opts?: RenderOptions): string {
     "  /approve <id>                     Approve and execute a pending action (single-use)",
     "  /deny <id> [reason]               Deny a pending action",
     "  /stop                             Cancel active turn and stop session cleanly",
-    "  /settings [args...]               View or update policy settings (forbid-extra-cost, allow-experimental)",
+    "  /settings [args...]               View or update policy settings (forbid-extra-cost, allow-experimental, confirm-plan)",
     "  /quit                             Detach and exit CLI",
     "",
-    "Or type any natural-language coding request to send to the current Master.",
+    "Or just type what you need. With a team, the Master asks what it must know, and the team plans, builds,",
+    "tests and reviews it. /settings confirm-plan on lets you check each plan first.",
   ].join("\n");
 }
 
@@ -222,6 +227,30 @@ export function renderTeam(
     );
   }
   return lines.join("\n");
+}
+
+/** The team's report as Markdown: the Master's words first, then the facts Kynro recorded. */
+export function reportMarkdown(report: TeamReport): string {
+  const open = report.tasks.filter((t) => t.problem);
+  const list = (items: readonly string[]) => items.map((item) => `- ${item}`).join("\n");
+  const code = (items: readonly string[]) => items.map((item) => `\`${item}\``).join(", ");
+  const reviewed = [...new Set(report.tasks.flatMap((t) => t.reviewer ?? []))]
+    .map((id) => (id === MASTER ? "the Master (Kynro)" : id));
+  const facts = [
+    ...(report.files.length > 0 ? [`**Files:** ${code(report.files)}`] : []),
+    ...(report.packages.length > 0 ? [`**Packages:** ${code(report.packages)}`] : []),
+    ...(report.tests && report.files.length > 0 ? [`**Tests:** \`${report.tests}\` passed`] : []),
+    ...(reviewed.length > 0 ? [`**Reviewed by:** ${reviewed.join(", ")}`] : []),
+  ];
+  return [
+    report.summary,
+    report.howToRun && `### How to run it\n\n${report.howToRun}`,
+    facts.length > 0 && list(facts),
+    report.assumptions.length > 0 && `### Decided without asking\n\n${list(report.assumptions)}`,
+    open.length > 0 && `### Not finished\n\n${list(open.map((t) => `**${t.id}** (${t.title}): ${t.problem}`))}`,
+    report.remarks && `### Still open after the final review\n\n${report.remarks}`,
+    report.files.length > 0 && "The changes are in your files, not committed.",
+  ].filter(Boolean).join("\n\n");
 }
 
 export function renderTasks(tasks: readonly TaskNode[], opts?: RenderOptions): string {

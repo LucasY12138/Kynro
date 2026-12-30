@@ -34,10 +34,12 @@ export function project(t, files, reply, { providers = ["codex", "agy"], onStart
     }));
   }
   onStart?.(root);
-  const cli = new KynroCli({ projectRoot: root, registry });
+  /** What Kynro says while a command runs. */
+  const log = [];
+  const cli = new KynroCli({ projectRoot: root, registry, write: (text) => log.push(text) });
   t.after(async () => {
     await cli.close();
     rmSync(root, { recursive: true, force: true });
   });
-  return { root, cli, registry, run: async (input) => (await cli.executeInput(input)).output };
+  return { root, cli, registry, log, run: async (input) => (await cli.executeInput(input)).output };
 }

@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AgentBar, canUseAltScreen, CommandMenu, Composer, drawBox, KeyParser, PromptHistory, renderApprovalCard,
-  nextStep, Picker, pickReviewer, questionPicker, reviewCommands, addMemberPicker, memberRolePicker, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
+  nextStep, Picker, questionPicker, reviewCommands, addMemberPicker, memberRolePicker, renderMarkdown, sanitizeTerminalText, stripAnsi, style, Transcript, truncateVisible, visibleWidth, wrapVisible,
   type GuideAction, type InputEvent,
 } from "./index.js";
 import { agentStatus, welcomeLines } from "./tui/navigation.js";
-import { AGENT_ROLES, type TaskNode, type TeamMember } from "@kynro/protocol";
+import { AGENT_ROLES, reviewers, type TaskNode, type TeamMember } from "@kynro/protocol";
 
 test("KeyParser reassembles split escapes, UTF-8 and pastes", () => {
   const bytes = Buffer.from("中\x1b[A\x1b[200~line 1\nline 2\r\x1b[201~\x1b[<64;5;5M\r", "utf8");
@@ -244,18 +244,16 @@ test("nextStep follows a plan from running to review, fixes and completion", () 
   assert.equal(nextStep([], []), null);
   assert.equal(nextStep(team, [])?.picker, null, "a new team needs a goal");
   assert.deepEqual(first([task("a", "pending", null)], []), { type: "team" });
-  assert.deepEqual(commands(first([task("a", "pending", "codex#1")])), ["/run --ready"]);
+  assert.deepEqual(commands(first([task("a", "pending", "codex#1")])), ["/run --all"]);
   assert.equal(commands(first([task("a", "pending", "codex#1", { claimedPaths: [] })])), "ask");
   assert.equal(commands(first([task("a", "pending", "gone#1")])), "pick");
-  assert.deepEqual(commands(first([task("a", "failed", "codex#1"), task("b", "pending", "agy#1")])), ["/run a"]);
+  assert.deepEqual(commands(first([task("a", "failed", "codex#1"), task("b", "pending", "agy#1")])), ["/run --all"]);
 
   const reported = ["a", "b", "c"].map((id, i) => task(id, "reported", team[i]!.instanceId));
   assert.deepEqual(reviewCommands(reported, team), ["/review a agy#1", "/review b agy#1", "/review c codex#1"]);
-  assert.deepEqual(first([reported[0]!], [team[0]!]), { type: "team" }, "nobody may review their own work");
+  assert.deepEqual(commands(first([reported[0]!], [team[0]!])), ["/review a master"], "nobody may review their own work");
 
-  assert.deepEqual(commands(first([task("a", "in_review", "codex#1", { reviewRound: 1 })])), ["/run a"]);
-  const usedUp = nextStep(team, [task("a", "in_review", "codex#1", { reviewRound: 2 })])!;
-  assert.ok(!usedUp.picker!.options.some((o) => o.label === "Let the author fix it"), "a third review would be refused");
+  assert.deepEqual(commands(first([task("a", "in_review", "codex#1", { reviewRound: 1 })])), ["/run --all"]);
   assert.match(nextStep(team, [task("a", "verified", "codex#1")])!.picker!.title, /verified and applied/);
 });
 
@@ -357,11 +355,15 @@ test("questions show the recommendation first and accept any answer", () => {
   assert.equal(last.options.length, 3, "one question left needs no shortcut");
 });
 
-test("reviewers review first", () => {
+test("reviewers review first, and the Master when nobody else can", () => {
   const member = (instanceId: string, role: string) =>
     ({ instanceId, provider: instanceId.split("#")[0], role, status: "ready" }) as TeamMember;
   const team = [member("agy#1", "planner"), member("codex#1", "implementer"), member("codex#2", "reviewer")];
-  assert.equal(pickReviewer({ id: "a", ownerInstanceId: "codex#1" } as TaskNode, team)?.instanceId, "codex#2");
+  assert.deepEqual(reviewers(team, "codex#1"), ["codex#2", "master"], "planners and implementers do not review");
+  const pair = [member("codex#1", "lead"), member("agy#1", "general"), { ...member("agy#2", "general"), mode: "plan" as const }];
+  assert.deepEqual(reviewers(pair, "codex#1"), ["agy#1", "master"]);
+  const reported = ["a", "b"].map((id) => ({ id, status: "reported", ownerInstanceId: "codex#1", dependsOn: [] }) as unknown as TaskNode);
+  assert.deepEqual(reviewCommands(reported, team.slice(0, 2)), ["/review a master", "/review b master"]);
 });
 
 test("command palette ranks actions by context and keeps arguments out of narrow menus", () => {

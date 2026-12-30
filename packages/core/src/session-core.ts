@@ -788,7 +788,7 @@ export class SessionCore {
         cwd: params.cwd,
         env: buildSanitizedEnv(),
         encoding: "utf8",
-        timeout: 60000,
+        timeout: params.actionKind === "install_dependency" ? 5 * 60_000 : 60_000,
       });
       const combined = [stdout, stderr].filter(Boolean).join("\n").trim();
       this.store.completeActionExecution(params.idempotencyKey, "succeeded", 0, combined);

@@ -20,6 +20,7 @@ import {
   type TaskNode,
   type TeamMember,
   type TeamQuestion,
+  type TeamReport,
   type TurnSummary,
   type UsageReading,
   type WorkerMethod,
@@ -56,6 +57,7 @@ import {
   renderTurnSummary,
   renderUsage,
   renderWelcomeBanner,
+  reportMarkdown,
 } from "./render.js";
 import { LiveView } from "./tui/live-view.js";
 import { TerminalLauncher } from "./tui/terminal-launcher.js";
@@ -95,6 +97,10 @@ export interface CommandResult {
   goal?: string;
   /** What the Master needs to know first. Full-screen mode asks with menus. */
   questions?: TeamQuestion[];
+  /** How far the team got with the plan. */
+  outcome?: TeamReport["status"];
+  /** The team cannot work until the project has a Git repository with a commit. */
+  needsGit?: boolean;
   failed?: boolean;
 }
 
@@ -121,8 +127,10 @@ export class KynroCli {
   private latestSnapshot: SessionSnapshot | null = null;
   private lastSeq = 0;
   private turns: TurnRecord[] = [];
-  /** Receives what the Master says before it plans. Otherwise it becomes part of the command output. */
-  onMasterReply: ((text: string) => void) | null = null;
+  /** Receives the output of the first steps of a command while later ones run. Otherwise it joins the final output. */
+  onProgress: ((text: string) => void) | null = null;
+  /** The installation the team waits for. */
+  private installApproval: string | null = null;
   private readonly modelLists = new Map<string, { at: number; result: Promise<ModelInfo[]> }>();
   private probes: { at: number; result: Promise<ProbeResult[]> } | null = null;
   private eventListener: ((event: SessionEvent) => void) | null = null;
@@ -267,25 +275,62 @@ export class KynroCli {
     const said = this.styled ? renderMarkdown(text, columns).join("\n") : `[master] ${text}`;
     if (reply.questions) {
       const { questions } = reply;
-      if (this.onMasterReply) return { output: reply.message && said, questions };
+      if (this.onProgress) return { output: reply.message && said, questions };
       const asked = `${questionsText(questions)}\nAnswer in your own words, or with letters such as ${questions.map((_, i) => `${i + 1}a`).join(" ")}.`;
       return { output: reply.message ? `${said}\n${asked}` : asked, questions };
     }
     if (!reply.goal) return { output: said };
-    const { goal } = reply;
+    const { goal, assumptions } = reply;
     // Shown now, because planning can take minutes.
-    this.onMasterReply?.(said);
-    const plan = await this.createPlan(client, { goal }, columns).catch((error: Error) => ({ output: `[ERR] ${error.message}` }));
-    return {
-      output: this.onMasterReply ? plan.output : `${said}\n${plan.output}`,
-      goal,
-      failed: plan.output.startsWith("[ERR]"),
-    };
+    const before = this.show(said);
+    const plan: CommandResult = await this.createPlan(client, { goal, ...(assumptions ? { assumptions } : {}) }, columns)
+      .catch((error: Error) => ({ output: `[ERR] ${error.message}` }));
+    if (plan.output.startsWith("[ERR]") || (await this.refreshSnapshot())?.confirmPlan) {
+      return { ...plan, output: before + plan.output, goal, failed: plan.output.startsWith("[ERR]") };
+    }
+    const planned = before + this.show(plan.output);
+    return { ...(await this.deliver(client, columns, planned)), goal };
+  }
+
+  /** Shows a finished step right away. Returns what is still to be shown when nobody listens. */
+  private show(text: string): string {
+    this.onProgress?.(text);
+    return this.onProgress ? "" : `${text}\n`;
+  }
+
+  /** Has the team carry out the plan up to its report. `before` is the output of the steps before. */
+  private async deliver(client: WorkerClient, columns: number, before = ""): Promise<CommandResult> {
+    this.liveView.startCommand("The team is working…");
+    let report: TeamReport;
+    try {
+      report = await this.rpc<TeamReport>(client, "team.deliver", {}, NO_TIMEOUT);
+    } finally {
+      this.liveView.finishCommand();
+    }
+    const { status, tasks, approvalId } = report;
+    const say = (heading: string, tone: (text: string) => string, markdown: string) => ({
+      output: before + [
+        this.styled ? tone(heading) : heading,
+        this.styled ? renderMarkdown(markdown, columns).join("\n") : markdown,
+      ].filter(Boolean).join("\n"),
+      outcome: status,
+    });
+    if (status === "waiting_approval") {
+      this.installApproval = approvalId!;
+      return say(
+        this.styled ? "○ Waiting for your approval" : "[WAIT] Waiting for your approval", style.warn,
+        `The plan needs packages the project does not have: ${report.packages.join(", ")}. The team starts once you approve the installation${this.eventListener ? "" : ` with /approve ${approvalId}`}.`,
+      );
+    }
+    const open = tasks.filter((t) => t.problem).length;
+    return status === "completed"
+      ? say(this.styled ? "✓ Done" : "[OK] Done", style.success, reportMarkdown(report))
+      : say(`${this.styled ? "!" : "[STOP]"} ${open} of ${tasks.length} task${tasks.length === 1 ? "" : "s"} not finished`, style.warn, reportMarkdown(report));
   }
 
   private async createPlan(
     client: WorkerClient,
-    params: { goal: string } | { tasks: unknown[] },
+    params: { goal: string; assumptions?: string[] } | { tasks: unknown[] },
     columns: number,
   ): Promise<CommandResult> {
     if ("goal" in params) this.liveView.startCommand(`Planning: ${params.goal.replace(/\s+/g, " ")}`);
@@ -295,11 +340,12 @@ export class KynroCli {
     } finally {
       this.liveView.finishCommand();
     }
+    if (res.needsGit) return { output: `[ERR] ${res.reason}`, needsGit: true };
     if (!res.ok) return { output: `[ERR] Plan rejected: ${res.reason ?? "invalid DAG"}` };
     return {
       output: [
         this.styled
-          ? style.success("✓ Plan ready for review")
+          ? style.success("✓ Plan ready")
           : `[OK] Plan validated (mode=${res.mode}, waves=${res.waves.map((w) => `[${w.join(",")}]`).join(" -> ")})`,
         renderTasks(res.tasks, { styled: this.styled, columns }),
       ].join("\n"),
@@ -308,7 +354,9 @@ export class KynroCli {
 
   /** Next step after a team command, for terminals without the full-screen menus. */
   private async nextStepLine(input: string): Promise<string | null> {
-    const team = (await this.refreshSnapshot())?.team ?? [];
+    const snap = await this.refreshSnapshot();
+    if (snap?.pendingApprovals.some((a) => a.id === this.installApproval)) return `Next: /approve ${this.installApproval}`;
+    const team = snap?.team ?? [];
     const forTeam = input.startsWith("/") ? /^\/(dev|plan|tasks|run|review|assign)\b/.test(input) : team.length > 0;
     if (!forTeam) return null;
     const step = nextStep(team, await this.tasks());
@@ -454,6 +502,11 @@ export class KynroCli {
       return;
     }
 
+    if (event.type === "team.progress") {
+      const text = String(event.payload.text ?? "");
+      if (this.styled) this.liveView.printAbove(style.muted(text));
+      else this.emit(`[team] ${text}`);
+    }
     if (event.type === "approval.requested") {
       if (!this.worker && this.client) {
         void this.rpc<SessionSnapshot>(this.client, "snapshot").then((snapshot) => {
@@ -614,6 +667,10 @@ export class KynroCli {
       }
 
       case "dev": {
+        if (parsed.args[0] === "--init-git") {
+          await this.rpc(client, "workspace.init");
+          return { output: "[OK] Git is set up with an empty first commit. Your own files are not committed yet." };
+        }
         const { specs: parsedSpecs, noTerminal } = parseDevArgs(parsed.args);
         const specs: TeamMemberSpec[] = parsedSpecs.map((s) => ({
           provider: s.provider,
@@ -667,7 +724,7 @@ export class KynroCli {
         for (const s of res.skipped) {
           lines.push(`[SKIP] ${s.provider}: ${s.reason}`);
         }
-        return { output: lines.join("\n") };
+        return { output: lines.join("\n"), ...(res.parallelWorktreesEnabled ? {} : { needsGit: true }) };
       }
 
       case "agents": {
@@ -872,7 +929,8 @@ export class KynroCli {
 
       case "run": {
         const [taskId, ...paths] = parsed.args;
-        if (!taskId) return { output: "[ERR] Usage: /run <taskId> [paths...]" };
+        if (!taskId) return { output: "[ERR] Usage: /run <taskId> [paths...], /run --ready or /run --all" };
+        if (taskId === "--all") return this.deliver(client, columns);
         this.liveView.startCommand(`Running ${taskId === "--ready" ? "ready tasks in parallel" : `task ${taskId}`}…`);
         let result: { ok: boolean; output: string };
         try {
@@ -949,16 +1007,21 @@ export class KynroCli {
         const res = await this.rpc<ApprovalDecisionResult>(client, "approval.decide", {
           approvalId: parsed.approvalId,
           approve: true,
-        });
+        }, NO_TIMEOUT);
+        const forTeam = parsed.approvalId === this.installApproval;
         if (!res.ok) {
-          return { output: `[ERR] Approval failed: ${res.reason ?? res.executionOutput ?? "error"}` };
+          return {
+            output: `[ERR] Approval failed: ${res.reason ?? res.executionOutput ?? "error"}`,
+            ...(forTeam ? { outcome: "blocked" as const } : {}),
+          };
         }
-        return {
-          output: [
-            `[OK] Approved ${parsed.approvalId} (executed=${Boolean(res.executed)})`,
-            ...(res.executionOutput ? [res.executionOutput] : []),
-          ].join("\n"),
-        };
+        const output = [
+          `[OK] Approved ${parsed.approvalId} (executed=${Boolean(res.executed)})`,
+          ...(res.executionOutput ? [res.executionOutput] : []),
+        ].join("\n");
+        if (!forTeam) return { output };
+        this.installApproval = null;
+        return this.deliver(client, columns, this.show(output));
       }
 
       case "deny": {
@@ -973,7 +1036,13 @@ export class KynroCli {
         if (!res.ok) {
           return { output: `[ERR] Deny failed: ${res.reason ?? "error"}` };
         }
-        return { output: `[OK] Denied ${parsed.approvalId}. Action was not executed.` };
+        const output = `[OK] Denied ${parsed.approvalId}. Action was not executed.`;
+        if (parsed.approvalId !== this.installApproval) return { output };
+        this.installApproval = null;
+        return {
+          output: `${output}\nThe team cannot start without these packages. Tell the Master what to use instead, or continue with /run --all to be asked again.`,
+          outcome: "blocked",
+        };
       }
 
       case "stop": {
@@ -1107,7 +1176,7 @@ export class KynroCli {
           const res = await this.executeInput(line.trim());
           if (res.output) this.emit(res.output);
           if (res.shouldExit) break;
-          const next = await this.nextStepLine(line.trim());
+          const next = res.questions ? null : await this.nextStepLine(line.trim());
           if (next) this.emit(this.styled ? style.accent(next) : next);
         } catch (err) {
           this.liveView.finishCommand();

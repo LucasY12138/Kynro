@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { answersText, parseCliInput, type ApprovalRecord, type ModelInfo, type ProviderId, type SessionEvent, type TaskNode, type TeamQuestion, type TurnSummary, type UsageReading } from "@kynro/protocol";
 import type { ProbeResult } from "@kynro/adapters";
 import { agentStatus, approvalPicker, connectionPicker, sessionPicker, welcomeLines } from "./navigation.js";
-import type { KynroCli } from "../app.js";
+import type { CommandResult, KynroCli } from "../app.js";
 import { renderApprovalCard, renderDiff, renderTurnFooter } from "../render.js";
 import { AgentBar } from "./agent-bar.js";
 import { COMMANDS, CommandMenu } from "./command-menu.js";
@@ -13,7 +13,7 @@ import { Picker } from "./picker.js";
 import { Screen, type Frame, type ScreenOptions } from "./screen.js";
 import { formatDuration, oneLine, providerColor, sanitizeTerminalText, style, truncateVisible, visibleWidth } from "./theme.js";
 import {
-  addMemberPicker, assigneePicker, changeModelPicker, goalAsk, memberRolePicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, questionPicker, reviewerPicker, rolesPicker,
+  addMemberPicker, assigneePicker, changeModelPicker, gitPicker, goalAsk, memberRolePicker, membersPicker, modelPicker, nextStep, planFailedPicker, providerPicker, questionPicker, reviewerPicker, rolesPicker,
   type GuideAction, type GuidePicker, type GuideStep,
 } from "./team-guide.js";
 import { Transcript } from "./transcript.js";
@@ -148,7 +148,7 @@ export class FullscreenApp {
     if (history.length > 0) {
       this.transcript.add("notice", `Resumed ${snap?.sessionId}. Long prompts and responses above are excerpts.`);
     }
-    this.cli.onMasterReply = (text) => {
+    this.cli.onProgress = (text) => {
       this.transcript.add("styled", text);
       this.screen.update();
     };
@@ -243,6 +243,9 @@ export class FullscreenApp {
         break;
       case "agent.failed":
         this.transcript.add("tool", `✗ ${event.actor} ${oneLine(String(p.error ?? "failed"))}`);
+        break;
+      case "team.progress":
+        this.transcript.add("tool", String(p.text ?? ""));
         break;
       case "usage.updated":
         if (p.reading) {
@@ -354,14 +357,9 @@ export class FullscreenApp {
     this.picker = null;
     let exit = false;
     let ok = true;
-    let delegated: string | null = null;
-    let questions: TeamQuestion[] | null = null;
+    let result: Partial<CommandResult> = {};
     for (const input of inputs) {
-      const result = await this.execute(input);
-      exit = result.exit;
-      ok = result.ok;
-      delegated = result.goal;
-      questions = result.questions;
+      ({ exit, ok, result } = await this.execute(input));
       if (exit || this.cancelling || (!ok && !opts.keepGoing)) break;
     }
     const cancelled = this.cancelling;
@@ -382,38 +380,38 @@ export class FullscreenApp {
       void this.checkAgents(last.kind === "model" && ok && this.needsSetup);
     }
     const toMaster = last.kind === "prompt" && (this.cli.snapshot?.team.length ?? 0) > 0;
-    if (TEAM_COMMANDS.has(last.kind) || toMaster) {
-      const goal = delegated ?? /^\/plan\s+--auto\s+([\s\S]+)/.exec(inputs.at(-1)!)?.[1] ?? null;
-      if (goal && ok) this.goal = goal;
+    const { questions, outcome } = result;
+    if (TEAM_COMMANDS.has(last.kind) || toMaster || outcome) {
+      const goal = result.goal ?? /^\/plan\s+--auto\s+([\s\S]+)/.exec(inputs.at(-1)!)?.[1] ?? null;
+      if (goal && (ok || outcome)) this.goal = goal;
       // Questions stay open until the Master has read a message, so a failure or an interrupt loses no answers.
-      if (goal || (toMaster && ok)) this.questions = questions && { list: questions, answers: [] };
-      // A menu after every answer would interrupt a conversation with the Master.
-      if (cancelled || (toMaster && !delegated && !questions)) await this.refreshStep().catch(() => {});
-      else if (goal && !ok) this.offer(planFailedPicker(goal));
+      if (goal || (toMaster && ok)) this.questions = questions ? { list: questions, answers: [] } : null;
+      // After an answer or a report, the user goes on by typing. A menu would be in the way.
+      const settled = outcome === "completed" || (toMaster && !result.goal && !questions);
+      if (cancelled || settled) await this.refreshStep().catch(() => {});
+      else if (result.needsGit) this.offer(gitPicker(goal));
+      else if (goal && !ok && !outcome) this.offer(planFailedPicker(goal));
       else await this.guide(true).catch(() => {});
     }
     this.screen.update();
     return ok && !cancelled;
   }
 
-  private async execute(input: string): Promise<{ ok: boolean; exit: boolean; goal: string | null; questions: TeamQuestion[] | null }> {
+  private async execute(input: string): Promise<{ ok: boolean; exit: boolean; result: Partial<CommandResult> }> {
     const sessionBefore = this.cli.sessionId;
     this.streamed = "";
     this.transcript.add("user", input);
     this.transcript.toBottom();
     let exit = false;
     let ok = true;
-    let goal: string | null = null;
-    let questions: TeamQuestion[] | null = null;
+    let result: Partial<CommandResult> = {};
     try {
-      const result = await this.cli.executeInput(input, this.contentWidth());
+      result = await this.cli.executeInput(input, this.contentWidth());
       exit = result.shouldExit ?? false;
-      ok = !result.output.startsWith("[ERR]") && !result.failed;
-      goal = result.goal ?? null;
-      questions = result.questions ?? null;
+      ok = !result.output?.startsWith("[ERR]") && !result.failed;
       if (this.cli.sessionId !== sessionBefore) {
         this.showSession();
-        return { ok, exit, goal, questions };
+        return { ok, exit, result };
       }
       if (result.summary) {
         this.settleResponse(result.summary);
@@ -435,7 +433,7 @@ export class FullscreenApp {
         }
       }
     }
-    return { ok, exit, goal, questions };
+    return { ok, exit, result };
   }
 
   // ---- Menus -----------------------------------------------------------------------------

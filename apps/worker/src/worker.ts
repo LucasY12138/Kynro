@@ -1,3 +1,4 @@
+import { Autopilot } from "./autopilot.js";
 import { TeamExecution } from "./team-execution.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
@@ -512,7 +513,8 @@ export class SessionWorker {
       case "plan.create": {
         if (typeof params.goal === "string") {
           const { goal } = params;
-          return this.team.cancellable(() => this.team.plan(goal));
+          const assumptions = Array.isArray(params.assumptions) ? params.assumptions.map(String) : [];
+          return this.team.cancellable(() => this.team.plan(goal, { assumptions }));
         }
         const tasks = Array.isArray(params.tasks) ? (params.tasks as ProposedTask[]) : [];
         return this.planner.proposeAndValidatePlan(tasks);
@@ -523,6 +525,15 @@ export class SessionWorker {
 
       case "team.instruct":
         return this.team.cancellable(() => this.team.instruct(String(params.message ?? "")));
+
+      case "team.deliver":
+        return this.team.cancellable(() =>
+          new Autopilot(this.sessionId, this.workspace.projectRoot, this.store, this.planner, this.core, this.team).run(),
+        );
+
+      case "workspace.init":
+        this.workspace.initRepository();
+        return { ok: true };
 
       case "roles.list":
         return this.planner.listRoles();

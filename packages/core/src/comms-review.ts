@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { MAX_REVIEW_ROUNDS } from "@kynro/protocol";
 import type {
   AgentMessage,
   DataClassification,
@@ -347,7 +348,7 @@ export class CommsAndReviewEngine {
    * - Rejects self-review (`reviewerInstanceId === authorInstanceId`).
    * - Rejects failing or missing test evidence.
    * - Rejects stale evidence (`reviewedDiffHash !== task.evidence.diffHash`).
-   * - Enforces max review rounds (default 2) to prevent infinite review loops.
+   * - Enforces max review rounds (default 3) to prevent infinite review loops.
    */
   verifyCrossReview(params: {
     taskId: string;
@@ -358,7 +359,7 @@ export class CommsAndReviewEngine {
     apply?: () => void;
     maxRounds?: number;
   }): { ok: boolean; verified: boolean; review?: ReviewRecord; reason?: string } {
-    const maxRounds = params.maxRounds ?? 2;
+    const maxRounds = params.maxRounds ?? MAX_REVIEW_ROUNDS;
     const task = this.store.listTasks(this.sessionId).find((t) => t.id === params.taskId);
     if (!task) return { ok: false, verified: false, reason: `Task '${params.taskId}' not found.` };
 

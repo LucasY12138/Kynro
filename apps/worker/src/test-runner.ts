@@ -16,7 +16,11 @@ export interface TestCommand {
   nodeArgs: string[] | null;
 }
 
-interface PackageJson {
+export interface PackageJson {
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
   scripts?: Record<string, string>;
   workspaces?: unknown;
 }

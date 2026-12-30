@@ -26,10 +26,14 @@ function teamReply(prompt) {
       : { action: "delegate", message: "The planner starts now", goal: `Goal: ${input.message}` };
   } else if (input.goal) {
     const split = input.goal.includes("merge") ? ["c"] : ["a", "b"];
-    reply = { plan: "# Approach\n\nKeep it small.", tasks: split.map((id, i) => ({
+    reply = { plan: "# Approach\n\nKeep it small.", dependencies: input.goal.includes("package") ? ["left-lib"] : [], tasks: split.map((id, i) => ({
       id, title: `write ${id}`, description: `Export the number one from ${id}.mjs.`, dependsOn: [], claimedPaths: [`${id}.mjs`, `${id}.test.mjs`],
       ownerInstanceId: input.members[i % input.members.length].instanceId,
     })) };
+  } else if (input.finished) {
+    reply = { summary: "Both files export the number **one**.", howToRun: "Run `node a.mjs`." };
+  } else if (input.request) {
+    reply = { verdict: "approved", comments: "Complete" };
   } else if (input.diffHash) {
     const again = input.task === "write b" && reviewsOfB++ === 0;
     reply = { diffHash: input.diffHash, verdict: again ? "changes_requested" : "approved", comments: again ? "Rename it" : "Good" };

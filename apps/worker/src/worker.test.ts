@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { initFixtureGitRepo, runGit } from "@kynro/workspace";
 import type { SessionEvent, SessionSnapshot } from "@kynro/protocol";
 import { SessionStore } from "@kynro/store";
 import { AdapterRegistry, FakeAdapter } from "@kynro/adapters";
@@ -242,6 +243,8 @@ test("read-only observe client receives live agent events while mutating RPCs st
 
 test("turn.cancel stops Master turns and team work, and the session stays usable", { timeout: 20_000 }, async (t) => {
   const dir = tempDir(t);
+  initFixtureGitRepo(dir);
+  runGit(dir, ["commit", "--allow-empty", "-qm", "x"]);
   const registry = new AdapterRegistry();
   let started: () => void = () => {};
   registry.register(
