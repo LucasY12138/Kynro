@@ -7,6 +7,8 @@
 
 **Universal Multi-Agent CLI** — describe an engineering goal in one terminal and let a switchable native **Master Agent** coordinate multiple native coding CLIs (**OpenAI Codex**, **Antigravity**, and **Claude Code** *[experimental]*) with isolated Git worktrees, verifiable cross-review, policy-enforced safety boundaries, and crash-safe local state.
 
+**New to Kynro?** Follow the step-by-step beginner's tutorial: [English](docs/TUTORIAL.md) | [繁體中文](docs/TUTORIAL.zh-TW.md)
+
 ---
 
 ## Why Kynro?
@@ -52,7 +54,7 @@ Local Session Worker (apps/worker)
 | --- | --- | --- | --- | --- |
 | **Codex** (`codex`) | `codex app-server --stdio` | **Primary** | `codex login` (ChatGPT) | Supported |
 | **Antigravity** (`agy`) | `agy acp` | **Primary** | `agy login` (Google OAuth) | Supported |
-| **Claude Code** (`claude`) | `claude -p --input-format stream-json` | **Experimental** | `claude auth login` (claude.ai) | Reported as `Unknown` |
+| **Claude Code** (`claude`) | `claude -p --input-format stream-json` | **Experimental** | `claude auth login` (claude.ai) | After the first turn |
 
 See the full [Provider Capability & Licensing Matrix](docs/providers/matrix.md) for version ranges and terms boundaries.
 
@@ -110,6 +112,20 @@ Run `kynro` inside any project directory (or pass `--cwd <path>`):
 cd /path/to/your-project
 kynro
 ```
+
+Kynro opens full screen, so you see only the new session. Your earlier terminal contents return when you exit. The connected agents and their remaining 5-hour and weekly limits appear below the prompt (`*` marks the Master, `↻` the reset time). Claude Code reports its limits during a turn, so its row shows `—` until its first turn.
+
+| Key | Action |
+| --- | --- |
+| `Enter` / `Ctrl+J` | Send / insert a new line (`Shift+Enter` too, where the terminal supports it) |
+| `/` | Open the command menu; `↑` `↓` choose, `Tab` completes |
+| `↑` `↓` | Previous prompts (saved in `.kynro/history`, with recognized secrets redacted) |
+| `Esc` or `Ctrl+C` | Interrupt the running turn or team task |
+| `y` / `n` / `Esc` | Allow, deny or postpone a pending approval |
+| Mouse wheel, `PgUp` / `PgDn` | Scroll the conversation |
+| `Ctrl+C` twice, or `Ctrl+D` | Exit |
+
+To keep output in the terminal's own scrollback instead, use `kynro --no-alt-screen` or set `KYNRO_ALT_SCREEN=never`. Kynro does this automatically in Zellij and in terminals smaller than 40×10. Set `KYNRO_MOUSE=off` to select text without holding a modifier key.
 
 You can also target a specific starting Master or resume a prior session directly:
 
@@ -191,6 +207,7 @@ kynro --session <sessionId>
 | `kynro --cwd <dir> ...` | Target a specific workspace directory |
 | `kynro --provider <name>` | Choose initial Master provider (`codex`, `agy`, `claude`) |
 | `kynro --session <id>` | Attach to or resume an existing session ID |
+| `kynro --no-alt-screen` | Run inline and keep output in the terminal scrollback |
 
 ### Interactive Slash Commands
 
@@ -253,7 +270,7 @@ Approvals are **single-use** and bound to `actor`, `command`, `args`, `cwd`, `pa
 npm ci --ignore-scripts   # Clean install (zero native scripts)
 npm run build             # Strict TypeScript workspace build (tsc -b)
 npm run typecheck         # Full workspace + Phase 0 typecheck
-npm run test:all          # All 34 automated tests (Phases 0–5, security regression, adapter contract)
+npm run test:all          # All automated tests (Phases 0–5, security regression, adapter contract)
 npm run release:gate      # Full pre-release gate including npm pack --dry-run audit
 ```
 

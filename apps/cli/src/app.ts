@@ -17,8 +17,9 @@ import {
   type TeamMember,
   type TurnSummary,
   type UsageReading,
+  type WorkerMethod,
 } from "@kynro/protocol";
-import { SessionStore } from "@kynro/store";
+import { SessionStore, type TurnRecord } from "@kynro/store";
 import {
   createDefaultRegistry,
   getConnectGuidance,
@@ -51,34 +52,13 @@ import {
 } from "./render.js";
 import { LiveView } from "./tui/live-view.js";
 import { TerminalLauncher } from "./tui/terminal-launcher.js";
-import { style, supportsColor } from "./tui/theme.js";
+import { canUseAltScreen } from "./tui/screen.js";
+import { COMMANDS } from "./tui/command-menu.js";
+import { FullscreenApp } from "./tui/fullscreen.js";
+import { sanitizeDeep, style, supportsColor } from "./tui/theme.js";
 
-const SLASH_COMMANDS = [
-  "/help",
-  "/doctor",
-  "/connect",
-  "/model",
-  "/dev",
-  "/agents",
-  "/team",
-  "/plan",
-  "/assign",
-  "/tasks",
-  "/chat",
-  "/broadcast",
-  "/discuss",
-  "/run",
-  "/review",
-  "/background",
-  "/status",
-  "/usage",
-  "/resume",
-  "/approve",
-  "/deny",
-  "/stop",
-  "/settings",
-  "/quit",
-] as const;
+/** Commands that run agents wait for the agent or a cancel, not for a client-side deadline. */
+const NO_TIMEOUT = 0;
 
 export interface KynroCliOptions {
   projectRoot: string;
@@ -91,6 +71,7 @@ export interface KynroCliOptions {
   detachedWorker?: boolean;
   columns?: number;
   styled?: boolean;
+  noAltScreen?: boolean;
   autoLaunchTerminals?: boolean;
   write?: (text: string) => void;
 }
@@ -101,8 +82,9 @@ export class KynroCli {
   private readonly runtimeDir: string;
   private readonly registry: AdapterRegistry;
   private readonly allowedProviders?: ProviderId[];
-  private readonly columns: number;
-  private readonly styled: boolean;
+  private readonly fixedColumns: number | undefined;
+  private readonly noAltScreen: boolean;
+  private styled: boolean;
   private readonly autoLaunchTerminals: boolean;
   private readonly writeFn: (text: string) => void;
   private readonly liveView: LiveView;
@@ -116,6 +98,8 @@ export class KynroCli {
   private terminalLauncher: TerminalLauncher | null = null;
   private latestSnapshot: SessionSnapshot | null = null;
   private lastSeq = 0;
+  private turns: TurnRecord[] = [];
+  private eventListener: ((event: SessionEvent) => void) | null = null;
 
   constructor(opts: KynroCliOptions) {
     this.projectRoot = realpathSync(resolve(opts.projectRoot));
@@ -125,7 +109,8 @@ export class KynroCli {
     this.detached = opts.detachedWorker === true && !opts.registry;
     this.registry = opts.registry ?? createDefaultRegistry(this.projectRoot);
     this.allowedProviders = opts.allowedProviders;
-    this.columns = opts.columns ?? (process.stdout.columns || 80);
+    this.fixedColumns = opts.columns;
+    this.noAltScreen = opts.noAltScreen ?? false;
     this.styled = opts.styled ?? Boolean(process.stdout.isTTY && supportsColor() && !opts.write);
     this.autoLaunchTerminals = opts.autoLaunchTerminals ?? this.styled;
     this.writeFn = opts.write ?? ((text) => process.stdout.write(`${text}\n`));
@@ -133,6 +118,71 @@ export class KynroCli {
       enabled: this.styled && !opts.write,
       columns: () => process.stdout.columns || this.columns,
     });
+  }
+
+  /** Current width: it changes when the terminal is resized. */
+  private get columns(): number {
+    return this.fixedColumns ?? (process.stdout.columns || 80);
+  }
+
+  get root(): string {
+    return this.projectRoot;
+  }
+
+  get sessionId(): string | null {
+    return this.latestSnapshot?.sessionId ?? null;
+  }
+
+  /** The most recent snapshot, without contacting the worker. */
+  get snapshot(): SessionSnapshot | null {
+    return this.latestSnapshot;
+  }
+
+  /** Earlier turns of the attached session, oldest first. */
+  get history(): readonly TurnRecord[] {
+    return this.turns;
+  }
+
+  get live(): LiveView {
+    return this.liveView;
+  }
+
+  /** Hands all drawing to a full-screen renderer. */
+  useExternalRenderer(listener: (event: SessionEvent) => void): void {
+    this.styled = true;
+    this.liveView.disableDrawing();
+    this.eventListener = listener;
+  }
+
+  async refreshSnapshot(): Promise<SessionSnapshot | null> {
+    if (this.client) this.latestSnapshot = await this.rpc<SessionSnapshot>(this.client, "snapshot");
+    return this.latestSnapshot;
+  }
+
+  /** Probes every provider in the background; results arrive as `usage.updated` events. */
+  async checkProviders(): Promise<void> {
+    if (this.client) await this.rpc(this.client, "doctor");
+  }
+
+  async refreshUsage(providers: string[]): Promise<void> {
+    if (this.client && providers.length > 0) {
+      await this.rpc(this.client, "usage.read", { providers, background: true });
+    }
+  }
+
+  /** Interrupts the running turn or team operation. The pending command then settles by itself. */
+  async cancelActive(): Promise<void> {
+    if (this.client) await this.rpc(this.client, "turn.cancel");
+  }
+
+  /** Every worker reply passes through here: agent text must not carry terminal control codes. */
+  private async rpc<T>(
+    client: WorkerClient,
+    method: WorkerMethod,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> {
+    return sanitizeDeep(await client.call<T>(method, params, timeoutMs));
   }
 
   private emit(text: string): void {
@@ -228,9 +278,10 @@ export class KynroCli {
 
   private async attach(client: WorkerClient): Promise<SessionSnapshot> {
     client.onEvent((evt) => this.handleWorkerEvent(evt));
-    const attached = await client.call<{ snapshot: SessionSnapshot; events: SessionEvent[] }>(
-      "attach", { fromSeq: 0 },
+    const attached = await this.rpc<{ snapshot: SessionSnapshot; turns?: TurnRecord[] }>(
+      client, "attach", { fromSeq: Number.MAX_SAFE_INTEGER },
     );
+    this.turns = attached.turns ?? [];
     this.client = client;
     this.lastSeq = attached.snapshot.lastSeq;
     this.latestSnapshot = attached.snapshot;
@@ -238,15 +289,22 @@ export class KynroCli {
     return attached.snapshot;
   }
 
-  private handleWorkerEvent(event: SessionEvent): void {
+  private handleWorkerEvent(raw: SessionEvent): void {
+    const streamed = /\.(delta|thinking)$/.test(raw.type);
+    // Streamed text may split an escape sequence, so renderers clean it after joining the chunks.
+    const event = streamed ? raw : { ...raw, payload: sanitizeDeep(raw.payload) };
     if (event.seq > this.lastSeq) {
       this.lastSeq = event.seq;
     }
     this.liveView.handleEvent(event);
+    if (this.eventListener) {
+      this.eventListener(event);
+      return;
+    }
 
     if (event.type === "approval.requested") {
       if (!this.worker && this.client) {
-        void this.client.call<SessionSnapshot>("snapshot").then((snapshot) => {
+        void this.rpc<SessionSnapshot>(this.client, "snapshot").then((snapshot) => {
           this.latestSnapshot = snapshot;
           const approval = snapshot.pendingApprovals.find(a => a.id === event.payload.approvalId);
           if (approval) {
@@ -257,7 +315,7 @@ export class KynroCli {
         }).catch(() => {});
         return;
       }
-      const snap = this.worker?.core.getSnapshot();
+      const snap = this.worker ? sanitizeDeep(this.worker.core.getSnapshot()) : undefined;
       const apprId = String(event.payload.approvalId ?? "");
       const appr = snap?.pendingApprovals.find((a) => a.id === apprId);
       if (appr) {
@@ -272,15 +330,18 @@ export class KynroCli {
     return this.worker?.core.getSnapshot() ?? null;
   }
 
-  async executeInput(rawInput: string): Promise<{ output: string; shouldExit?: boolean }> {
+  async executeInput(
+    rawInput: string,
+    columns = this.columns,
+  ): Promise<{ output: string; shouldExit?: boolean; summary?: TurnSummary }> {
     const parsed = parseCliInput(rawInput);
-    const renderOpts = { styled: this.styled };
+    const renderOpts = { styled: this.styled, columns };
     if (parsed.kind === "help") return { output: renderHelp(renderOpts) };
     if (parsed.kind === "resume") {
       if (parsed.sessionId) {
         const snap = await this.openSession(parsed.sessionId);
         return {
-          output: `[OK] Resumed session ${snap.sessionId}\n${renderHeader(snap, this.columns, renderOpts)}`,
+          output: `[OK] Resumed session ${snap.sessionId}\n${renderHeader(snap, columns, renderOpts)}`,
         };
       }
       if (!existsSync(this.dbPath)) return { output: renderSessionsList([], renderOpts) };
@@ -301,16 +362,16 @@ export class KynroCli {
       case "doctor": {
         this.liveView.startCommand("Probing native CLIs & quotas…");
         try {
-          const probes = await client.call<ProbeResult[]>("doctor");
+          const probes = await this.rpc<ProbeResult[]>(client, "doctor");
           this.liveView.finishCommand();
-          return { output: renderDoctor(probes, this.columns, renderOpts) };
+          return { output: renderDoctor(probes, columns, renderOpts) };
         } finally {
           this.liveView.finishCommand();
         }
       }
 
       case "connect": {
-        const probes = await client.call<ProbeResult[]>("doctor");
+        const probes = await this.rpc<ProbeResult[]>(client, "doctor");
         const filtered = parsed.provider
           ? probes.filter((p) => p.provider === parsed.provider)
           : probes;
@@ -327,14 +388,14 @@ export class KynroCli {
 
       case "model": {
         if (!parsed.target) {
-          const snap = await client.call<SessionSnapshot>("snapshot");
+          const snap = await this.rpc<SessionSnapshot>(client, "snapshot");
           this.latestSnapshot = snap;
-          const probes = await client.call<ProbeResult[]>("doctor");
+          const probes = await this.rpc<ProbeResult[]>(client, "doctor");
           return {
             output: [
-              renderHeader(snap, this.columns, renderOpts),
+              renderHeader(snap, columns, renderOpts),
               "",
-              renderDoctor(probes, this.columns, renderOpts),
+              renderDoctor(probes, columns, renderOpts),
             ].join("\n"),
           };
         }
@@ -342,7 +403,7 @@ export class KynroCli {
         this.liveView.startCommand(`Switching Master to ${parsed.target}…`);
         let res: SwitchMasterResult;
         try {
-          res = await client.call<SwitchMasterResult>("master.switch", {
+          res = await this.rpc<SwitchMasterResult>(client, "master.switch", {
             provider,
             model,
             reason: "user /model",
@@ -372,17 +433,17 @@ export class KynroCli {
       }
 
       case "status": {
-        const snap = await client.call<SessionSnapshot>("snapshot");
+        const snap = await this.rpc<SessionSnapshot>(client, "snapshot");
         this.latestSnapshot = snap;
         this.liveView.syncTeamMembers(snap.team);
-        const parts = [renderHeader(snap, this.columns, renderOpts)];
+        const parts = [renderHeader(snap, columns, renderOpts)];
         if (snap.team.length > 0) {
           parts.push(
             "",
             renderTeam(snap.team, {
               ...renderOpts,
               liveStates: this.liveView.getAgentStates(),
-              columns: this.columns,
+              columns,
             }),
           );
         }
@@ -402,7 +463,7 @@ export class KynroCli {
         this.liveView.startCommand("Initializing /dev multi-agent team…");
         let res: DevTeamResult;
         try {
-          res = await client.call<DevTeamResult>("team.dev", {
+          res = await this.rpc<DevTeamResult>(client, "team.dev", {
             ...(specs.length > 0 ? { specs } : {}),
           });
         } finally {
@@ -434,7 +495,7 @@ export class KynroCli {
           renderTeam(res.members, {
             ...renderOpts,
             liveStates: this.liveView.getAgentStates(),
-            columns: this.columns,
+            columns,
           }),
           ...launchedNotes,
         ];
@@ -448,13 +509,13 @@ export class KynroCli {
       }
 
       case "agents": {
-        const members = await client.call<TeamMember[]>("team.list");
+        const members = await this.rpc<TeamMember[]>(client, "team.list");
         this.liveView.syncTeamMembers(members);
         return {
           output: renderTeam(members, {
             ...renderOpts,
             liveStates: this.liveView.getAgentStates(),
-            columns: this.columns,
+            columns,
           }),
         };
       }
@@ -462,17 +523,17 @@ export class KynroCli {
       case "team": {
         const [sub, instanceId, role] = parsed.args;
         if (sub === "role" && instanceId && role) {
-          const updated = await client.call<TeamMember>("team.update", { instanceId, role });
+          const updated = await this.rpc<TeamMember>(client, "team.update", { instanceId, role });
           return { output: `[OK] Updated ${updated.instanceId} role -> ${updated.role}` };
         }
-        const members = await client.call<TeamMember[]>("team.list");
+        const members = await this.rpc<TeamMember[]>(client, "team.list");
         this.liveView.syncTeamMembers(members);
         return {
           output: [
             renderTeam(members, {
               ...renderOpts,
               liveStates: this.liveView.getAgentStates(),
-              columns: this.columns,
+              columns,
             }),
             "Update role with: /team role <instanceId> <lead|planner|frontend|backend|reviewer|qa|general>",
           ].join("\n"),
@@ -527,10 +588,9 @@ export class KynroCli {
         if (template === "--auto") this.liveView.startCommand(`Planning task DAG for: ${goal}`);
         let res: PlanValidationResult;
         try {
-          res = await client.call<PlanValidationResult>(
-            "plan.create",
+          res = await this.rpc<PlanValidationResult>(client, "plan.create",
             template === "--auto" ? { goal } : { tasks },
-            300000,
+            NO_TIMEOUT,
           );
         } finally {
           this.liveView.finishCommand();
@@ -541,7 +601,7 @@ export class KynroCli {
         return {
           output: [
             `[OK] Plan validated (mode=${res.mode}, waves=${res.waves.map((w) => `[${w.join(",")}]`).join(" -> ")})`,
-            renderTasks(res.tasks, { ...renderOpts, columns: this.columns }),
+            renderTasks(res.tasks, { ...renderOpts, columns }),
           ].join("\n"),
         };
       }
@@ -550,7 +610,7 @@ export class KynroCli {
         if (!parsed.taskId || !parsed.instanceId) {
           return { output: "[ERR] Usage: /assign <taskId> <instanceId>" };
         }
-        const task = await client.call<TaskNode>("task.assign", {
+        const task = await this.rpc<TaskNode>(client, "task.assign", {
           taskId: parsed.taskId,
           instanceId: parsed.instanceId,
         });
@@ -558,19 +618,19 @@ export class KynroCli {
       }
 
       case "tasks": {
-        const tasks = await client.call<TaskNode[]>("tasks.list");
-        return { output: renderTasks(tasks, { ...renderOpts, columns: this.columns }) };
+        const tasks = await this.rpc<TaskNode[]>(client, "tasks.list");
+        return { output: renderTasks(tasks, { ...renderOpts, columns }) };
       }
 
       case "chat": {
         if (!parsed.to || !parsed.message) {
           return { output: "[ERR] Usage: /chat <instanceId> <message>" };
         }
-        const res = await client.call<SendMessageResult>("message.send", {
+        const res = await this.rpc<SendMessageResult>(client, "message.send", {
           from: "user",
           to: parsed.to,
           body: parsed.message,
-        }, 900000);
+        }, NO_TIMEOUT);
         if (!res.ok) return { output: `[ERR] Message blocked: ${res.reason}` };
         return {
           output: [
@@ -585,10 +645,10 @@ export class KynroCli {
         if (!parsed.message) {
           return { output: "[ERR] Usage: /broadcast <message>" };
         }
-        const res = await client.call<SendMessageResult>("message.broadcast", {
+        const res = await this.rpc<SendMessageResult>(client, "message.broadcast", {
           from: "user",
           body: parsed.message,
-        }, 900000);
+        }, NO_TIMEOUT);
         if (!res.ok) return { output: `[ERR] Broadcast failed: ${res.reason}` };
         return {
           output: [
@@ -603,10 +663,10 @@ export class KynroCli {
         if (!parsed.topic) {
           return { output: "[ERR] Usage: /discuss <topic>" };
         }
-        const res = await client.call<DiscussResult>("message.discuss", {
+        const res = await this.rpc<DiscussResult>(client, "message.discuss", {
           topic: parsed.topic,
           maxRounds: 2,
-        }, 900000);
+        }, NO_TIMEOUT);
         return {
           output: [
             `[OK] Discussion ${res.threadId} finished (${res.roundsCompleted} rounds, stop=${res.stoppedReason}):`,
@@ -621,7 +681,7 @@ export class KynroCli {
         this.liveView.startCommand(`Running ${taskId === "--ready" ? "ready tasks in parallel" : `task ${taskId}`}…`);
         let result: { ok: boolean; output: string };
         try {
-          result = await client.call<{ ok: boolean; output: string }>("task.run", { taskId, paths }, 300000);
+          result = await this.rpc<{ ok: boolean; output: string }>(client, "task.run", { taskId, paths }, NO_TIMEOUT);
         } finally {
           this.liveView.finishCommand();
         }
@@ -635,10 +695,9 @@ export class KynroCli {
         this.liveView.startCommand(`Cross-reviewing ${parsed.taskId} with ${parsed.reviewerId}…`);
         let res: { ok: boolean; verified: boolean; reason?: string; comments?: string };
         try {
-          res = await client.call<{ ok: boolean; verified: boolean; reason?: string; comments?: string }>(
-            "review.run",
+          res = await this.rpc<{ ok: boolean; verified: boolean; reason?: string; comments?: string }>(client, "review.run",
             { taskId: parsed.taskId, reviewerInstanceId: parsed.reviewerId },
-            300000,
+            NO_TIMEOUT,
           );
         } finally {
           this.liveView.finishCommand();
@@ -663,7 +722,7 @@ export class KynroCli {
             ].join("\n"),
           };
         }
-        const snap = await client.call<SessionSnapshot>("background.enable", {
+        const snap = await this.rpc<SessionSnapshot>(client, "background.enable", {
           confirmed: true,
           ttlMinutes,
         });
@@ -673,7 +732,7 @@ export class KynroCli {
       }
 
       case "usage": {
-        const readings = await client.call<UsageReading[]>("usage.read");
+        const readings = await this.rpc<UsageReading[]>(client, "usage.read");
         return { output: renderUsage(readings, renderOpts) };
       }
 
@@ -681,7 +740,7 @@ export class KynroCli {
         if (!parsed.approvalId) {
           return { output: "[ERR] Usage: /approve <approvalId>" };
         }
-        const res = await client.call<ApprovalDecisionResult>("approval.decide", {
+        const res = await this.rpc<ApprovalDecisionResult>(client, "approval.decide", {
           approvalId: parsed.approvalId,
           approve: true,
         });
@@ -700,7 +759,7 @@ export class KynroCli {
         if (!parsed.approvalId) {
           return { output: "[ERR] Usage: /deny <approvalId> [reason]" };
         }
-        const res = await client.call<ApprovalDecisionResult>("approval.decide", {
+        const res = await this.rpc<ApprovalDecisionResult>(client, "approval.decide", {
           approvalId: parsed.approvalId,
           approve: false,
           ...(parsed.reason ? { note: parsed.reason } : {}),
@@ -713,11 +772,11 @@ export class KynroCli {
 
       case "stop": {
         if (this.detached) {
-          await client.call("session.stop");
+          await this.rpc(client, "session.stop");
           client.close();
           this.client = null;
         } else {
-          await client.call("turn.cancel");
+          await this.rpc(client, "turn.cancel");
         }
         await this.close();
         return { output: "[OK] Stopped active session and cleaned up subprocesses.", shouldExit: true };
@@ -726,7 +785,7 @@ export class KynroCli {
       case "settings": {
         const [key, value] = parsed.args;
         if (!key) {
-          const snap = await client.call<SessionSnapshot>("settings.get");
+          const snap = await this.rpc<SessionSnapshot>(client, "settings.get");
           return {
             output: [
               "Project Settings:",
@@ -738,21 +797,21 @@ export class KynroCli {
           };
         }
         if (key === "forbid-extra-cost" && (value === "on" || value === "off")) {
-          const snap = await client.call<SessionSnapshot>("settings.update", {
+          const snap = await this.rpc<SessionSnapshot>(client, "settings.update", {
             forbidExtraCost: value === "on",
           });
           return { output: `[OK] forbidExtraCost = ${snap.forbidExtraCost}` };
         }
         if (key === "allow-experimental" && (value === "on" || value === "off")) {
-          await client.call<SessionSnapshot>("settings.update", {
+          await this.rpc<SessionSnapshot>(client, "settings.update", {
             allowExperimental: value === "on",
           });
           return { output: `[OK] allowExperimental = ${value === "on"}` };
         }
         if (key === "allow-provider" && value) {
-          const current = await client.call<SessionSnapshot>("settings.get");
+          const current = await this.rpc<SessionSnapshot>(client, "settings.get");
           const next = Array.from(new Set([...current.allowedProviders, value as ProviderId]));
-          const snap = await client.call<SessionSnapshot>("settings.update", {
+          const snap = await this.rpc<SessionSnapshot>(client, "settings.update", {
             allowedProviders: next,
           });
           return { output: `[OK] allowedProviders = ${snap.allowedProviders.join(", ")}` };
@@ -765,21 +824,25 @@ export class KynroCli {
         this.liveView.startCommand("Thinking…");
         let summary: TurnSummary;
         try {
-          summary = await client.call<TurnSummary>("turn.submit", { prompt: parsed.text }, 300000);
+          summary = await this.rpc<TurnSummary>(client, "turn.submit", { prompt: parsed.text }, NO_TIMEOUT);
         } finally {
           this.liveView.finishCommand();
         }
-        return { output: renderTurnSummary(summary, renderOpts) };
+        return { output: renderTurnSummary(summary, renderOpts), summary };
       }
 
       case "unknown":
         return {
-          output: `[ERR] Unknown command '${parsed.command}'. Type /help for Phase 1 commands.`,
+          output: `[ERR] Unknown command '${parsed.command}'. Type /help for commands.`,
         };
     }
   }
 
   async runRepl(sessionId?: string, provider?: ProviderId): Promise<void> {
+    if (canUseAltScreen({ noAltScreen: this.noAltScreen })) {
+      await new FullscreenApp(this).run(sessionId, provider);
+      return;
+    }
     const snap = await this.openSession(sessionId, provider);
     this.emit(renderWelcomeBanner(snap, this.columns, { styled: this.styled }));
 
@@ -789,13 +852,26 @@ export class KynroCli {
       prompt: renderPrompt(snap, this.styled),
       completer: (line: string) => {
         if (!line.startsWith("/")) return [[], line];
-        const hits = SLASH_COMMANDS.filter((c) => c.startsWith(line));
-        return [hits.length > 0 ? [...hits] : [...SLASH_COMMANDS], line];
+        const names = COMMANDS.map((c) => c.name);
+        const hits = names.filter((c) => c.startsWith(line));
+        return [hits.length > 0 ? hits : names, line];
       },
     });
 
     let closed = false;
+    let running = false;
     rl.once("close", () => { closed = true; });
+    rl.on("SIGINT", () => {
+      if (running) {
+        this.liveView.printAbove(style.muted("Interrupting…"));
+        void this.cancelActive().catch(() => {});
+      } else if (rl.line) {
+        rl.write(null, { ctrl: true, name: "e" });
+        rl.write(null, { ctrl: true, name: "u" });
+      } else {
+        rl.close();
+      }
+    });
     const shutdown = () => {
       this.liveView.dispose();
       rl.close();
@@ -806,6 +882,7 @@ export class KynroCli {
     try {
       if (process.stdin.isTTY) rl.prompt();
       for await (const line of rl) {
+        running = true;
         try {
           const res = await this.executeInput(line.trim());
           if (res.output) this.emit(res.output);
@@ -814,6 +891,7 @@ export class KynroCli {
           this.liveView.finishCommand();
           this.emit(this.styled ? `${style.error("✗")} ${style.error((err as Error).message)}` : `[ERR] ${(err as Error).message}`);
         }
+        running = false;
         rl.setPrompt(renderPrompt(this.latestSnapshot, this.styled));
         if (process.stdin.isTTY && !closed) rl.prompt();
       }

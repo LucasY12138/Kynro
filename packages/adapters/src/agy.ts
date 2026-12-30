@@ -8,8 +8,10 @@ import type {
   AdapterStartOptions,
   AdapterTurnResult,
   AgentAdapter,
+  ProbeOptions,
   ProbeResult,
 } from "./types.js";
+import { parseAgyUsage, unknownUsage } from "./usage.js";
 
 const CLIENT_INFO = { name: "kynro", version: "0.1.0-alpha.0" };
 const AGY_ARGS = ["acp", "--sandbox", "--process-per-session", "--include-default-customizations=false"];
@@ -20,6 +22,7 @@ export class AgyAdapter implements AgentAdapter {
   private readonly defaultCwd: string;
   private channel: JsonRpcChannel | null = null;
   private sessionId: string | null = null;
+  private currentModel: string | null = null;
   private cachedVersion: string | null = null;
   private cachedCaps: ProviderCapabilities;
 
@@ -35,8 +38,10 @@ export class AgyAdapter implements AgentAdapter {
     });
   }
 
-  private detectVersion(cwd: string): { found: boolean; version: string | null; error?: string } {
-    const res = runSafeCli(this.binary, ["--version"], cwd);
+  private async detectVersion(
+    cwd: string,
+  ): Promise<{ found: boolean; version: string | null; error?: string }> {
+    const res = await runSafeCli(this.binary, ["--version"], cwd);
     if (!res.ok) {
       return { found: res.code !== "ENOENT", version: null, error: res.message };
     }
@@ -45,30 +50,9 @@ export class AgyAdapter implements AgentAdapter {
     return { found: true, version: ver };
   }
 
-  private parseUsageFromCli(cwd: string): UsageReading {
-    const res = runSafeCli(this.binary, ["usage", "--json"], cwd);
-    if (!res.ok) {
-      return this.unknownUsage("Unable to query agy usage");
-    }
-    try {
-      const parsed = JSON.parse(res.stdout) as { status?: string; response?: string };
-      if (parsed.status === "SUCCESS" && typeof parsed.response === "string") {
-        const matches = [...parsed.response.matchAll(/Remaining\s+(\d+)%/g)].map((m) => Number(m[1]));
-        const minRemaining = matches.length > 0 ? Math.min(...matches) : null;
-        return {
-          provider: "agy",
-          source: minRemaining !== null ? "provider_cli" : "unknown",
-          reportedAt: new Date().toISOString(),
-          remainingPercent: minRemaining,
-          usedPercent: minRemaining !== null ? 100 - minRemaining : null,
-          summary: minRemaining !== null ? `Min ${minRemaining}% remaining across pools` : "Unknown",
-          overageRisk: "none_known",
-        };
-      }
-    } catch {
-      // fall through
-    }
-    return this.unknownUsage("Unparseable agy usage output");
+  private async fetchUsage(model: string | null): Promise<UsageReading> {
+    const res = await runSafeCli(this.binary, ["usage", "--json"], this.defaultCwd);
+    return res.ok ? parseAgyUsage(res.stdout, model) : unknownUsage("agy", "Unable to query agy usage");
   }
 
   private async ensureChannel(cwd: string): Promise<{ channel: JsonRpcChannel; loadSupported: boolean }> {
@@ -96,9 +80,9 @@ export class AgyAdapter implements AgentAdapter {
     }
   }
 
-  async probe(): Promise<ProbeResult> {
+  async probe(opts: ProbeOptions = {}): Promise<ProbeResult> {
     const issues: string[] = [];
-    const verInfo = this.detectVersion(this.defaultCwd);
+    const verInfo = await this.detectVersion(this.defaultCwd);
     if (!verInfo.found || !verInfo.version) {
       issues.push(verInfo.error ?? "agy CLI not found on PATH.");
       const caps = evaluateCapabilities({
@@ -117,20 +101,20 @@ export class AgyAdapter implements AgentAdapter {
         loginStatus: "unknown",
         loginDetails: "CLI unavailable",
         capabilities: caps,
-        usage: this.unknownUsage("CLI unavailable"),
+        usage: unknownUsage("agy", "CLI unavailable"),
         issues,
         connectHint: getConnectGuidance("agy"),
       };
     }
 
-    const loginRes = runSafeCli(this.binary, ["login", "--status"], this.defaultCwd);
+    const loginRes = await runSafeCli(this.binary, ["login", "--status"], this.defaultCwd);
     const loginVerified = loginRes.ok && loginRes.stdout.includes("Google OAuth");
     const loginDetails = loginVerified
       ? "Verified Google OAuth official login"
       : "Not authenticated with Google OAuth";
     if (!loginVerified) issues.push("Antigravity CLI is not signed in via Google OAuth.");
 
-    const usage = this.parseUsageFromCli(this.defaultCwd);
+    const usage = await this.fetchUsage(opts.model === undefined ? this.currentModel : opts.model);
 
     let loadSupported = false;
     let acpOk = false;
@@ -183,7 +167,7 @@ export class AgyAdapter implements AgentAdapter {
   }
 
   async start(opts: AdapterStartOptions): Promise<AdapterSessionHandle> {
-    if (!this.cachedVersion) this.detectVersion(opts.cwd);
+    if (!this.cachedVersion) await this.detectVersion(opts.cwd);
     const { channel } = await this.ensureChannel(opts.cwd);
     const res = (await channel.request(
       "session/new",
@@ -195,6 +179,7 @@ export class AgyAdapter implements AgentAdapter {
       await channel.request("session/set_model", { sessionId: res.sessionId, modelId: opts.model });
     }
     this.sessionId = res.sessionId;
+    this.currentModel = opts.model ?? res.models?.currentModelId ?? null;
     return {
       provider: "agy",
       nativeSessionRef: res.sessionId,
@@ -205,7 +190,7 @@ export class AgyAdapter implements AgentAdapter {
   }
 
   async resume(nativeSessionRef: string, opts: AdapterStartOptions): Promise<AdapterSessionHandle> {
-    if (!this.cachedVersion) this.detectVersion(opts.cwd);
+    if (!this.cachedVersion) await this.detectVersion(opts.cwd);
     const { channel, loadSupported } = await this.ensureChannel(opts.cwd);
     if (loadSupported) {
       try {
@@ -216,6 +201,7 @@ export class AgyAdapter implements AgentAdapter {
         );
         if (opts.model) await channel.request("session/set_model", { sessionId: nativeSessionRef, modelId: opts.model });
         this.sessionId = nativeSessionRef;
+        this.currentModel = opts.model ?? null;
         return {
           provider: "agy",
           nativeSessionRef,
@@ -330,7 +316,7 @@ export class AgyAdapter implements AgentAdapter {
   }
 
   async readUsage(): Promise<UsageReading> {
-    return this.parseUsageFromCli(this.defaultCwd);
+    return this.fetchUsage(this.currentModel);
   }
 
   async close(): Promise<void> {
@@ -339,17 +325,5 @@ export class AgyAdapter implements AgentAdapter {
       this.channel = null;
     }
     this.sessionId = null;
-  }
-
-  private unknownUsage(summary: string): UsageReading {
-    return {
-      provider: "agy",
-      source: "unknown",
-      reportedAt: new Date().toISOString(),
-      remainingPercent: null,
-      usedPercent: null,
-      summary,
-      overageRisk: "unknown",
-    };
   }
 }

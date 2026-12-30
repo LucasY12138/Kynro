@@ -1,0 +1,98 @@
+"""Drives the full-screen CLI in a real pseudo-terminal. Usage: tui.pty.py <node> <scenario>"""
+import fcntl, os, pathlib, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, time
+
+node, scenario = sys.argv[1:3]
+fixture = pathlib.Path(__file__).with_name("tui-fixture.mjs")
+ENTER, LEAVE = b"\x1b[?1049h", b"\x1b[?1049l"
+
+class Session:
+    def __init__(self, root, *args):
+        self.out = b""
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        self.slave, self.before = slave, termios.tcgetattr(slave)
+        env = {**os.environ, "TERM": "xterm-256color"}
+        for key in ("ZELLIJ", "KYNRO_ALT_SCREEN", "KYNRO_MOUSE", "NO_COLOR"): env.pop(key, None)
+        self.proc = subprocess.Popen([node, fixture, root, *args], stdin=slave, stdout=slave, stderr=slave,
+                                     env=env, start_new_session=True)
+    def pump(self, seconds):
+        if select.select([self.master], [], [], seconds)[0]:
+            self.out += os.read(self.master, 65536)
+    def expect(self, needle, since=0, timeout=8):
+        end = time.monotonic() + timeout
+        while needle not in self.out[since:]:
+            assert time.monotonic() < end, f"missing {needle!r} in ...{self.out[-1500:]!r}"
+            self.pump(.05)
+        return len(self.out)
+    def send(self, data):
+        mark = len(self.out)
+        os.write(self.master, data)
+        return mark
+    def finish(self):
+        end = time.monotonic() + 8
+        while self.proc.poll() is None:
+            assert time.monotonic() < end, "did not exit"
+            self.pump(.05)
+        for _ in range(5): self.pump(.05)
+        return self.proc.returncode
+    def assert_restored(self):
+        assert self.out.count(ENTER) == self.out.count(LEAVE) == 1
+        tail = self.out[self.out.rindex(b"\x1b[?2004h"):]
+        for mode in (b"\x1b[?2004l", b"\x1b[?1000l", b"\x1b[?1006l", b"\x1b[?25h", b"\x1b[?7h"): assert mode in tail, mode
+        assert termios.tcgetattr(self.slave)[3] == self.before[3], "terminal still in raw mode"
+
+with tempfile.TemporaryDirectory(dir="/tmp") as root:
+    if scenario == "inline":
+        s = Session(root, "--no-alt-screen")
+        s.expect(b"KYNRO")
+        mark = s.send(b"slow task\r"); s.expect(b"Considering", mark)
+        mark = s.send(b"\x03"); s.expect(b"CANCELLED", mark)
+        s.send(b"/quit\r"); assert s.finish() == 0
+        assert ENTER not in s.out
+    else:
+        s = Session(root)
+        s.expect(b"Describe a task")
+        assert s.out.index(ENTER) < s.out.index(b"KYNRO")
+        s.expect(b"64% left")
+        if scenario == "quit":
+            # Three pasted lines form one prompt and wait for Enter.
+            s.send(b"\x1b[200~one\ntwo\nthree\x1b[201~"); time.sleep(.3); s.pump(.1)
+            assert b"Handled" not in s.out
+            mark = s.send(b"\r"); s.expect(b"DONE", mark)
+            assert b'one\\ntwo\\nthree' in s.out
+            assert b"PWNED" not in s.out
+            mark = s.send(b"slow task\r"); s.expect(b"esc to interrupt", mark)
+            mark = s.send(b"\x1b"); s.expect(b"CANCELLED", mark)
+            # Resizing repaints the whole screen at the new size.
+            fcntl.ioctl(s.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 50, 0, 0))
+            mark = len(s.out); os.kill(s.proc.pid, signal.SIGWINCH); end = s.expect(b"\x1b[?2026l", mark)
+            assert b"\x1b[2J" in s.out[mark:end] and not re.search(rb"\x1b\[(1[7-9]|2\d);1H", s.out[mark:end])
+            s.send(b"/quit\r"); assert s.finish() == 0
+            assert b"Resume this session: kynro --session sess_" in s.out[s.out.index(LEAVE):]
+        elif scenario == "approval":
+            mark = s.send(b"please approve\r"); s.expect(b"Approval required", mark)
+            s.send(b"y"); time.sleep(.2); s.pump(.1)
+            assert b"Approved" not in s.out, "a key typed before the card could be read must not approve"
+            time.sleep(.7)
+            mark = s.send(b"n"); s.expect(b"Denied", mark)
+            s.send(b"\x03"); s.expect(b"again to exit"); s.send(b"\x03"); assert s.finish() == 0
+        elif scenario == "resume":
+            mark = s.send(b"remember me\r"); s.expect(b"DONE", mark)
+            s.send(b"/quit\r"); assert s.finish() == 0
+            session = re.search(rb"--session (sess_\w+)", s.out)[1]
+            s.assert_restored()
+            s = Session(root)
+            s.expect(b"64% left")
+            assert b"remember me" not in s.out, "a new session starts empty"
+            mark = s.send(b"/resume " + session + b"\r")
+            s.expect(b"remember me", mark); s.expect(b"excerpts", mark)
+            s.send(b"\x04"); assert s.finish() == 0
+        elif scenario == "sigterm":
+            s.proc.send_signal(signal.SIGTERM); s.finish()
+        elif scenario == "crash":
+            s.send(b"crash now\r"); assert s.finish() != 0
+            assert b"fixture crash" in s.out[s.out.index(LEAVE):], "the error must be visible after leaving"
+        else:
+            raise SystemExit("unknown scenario")
+        s.assert_restored()
+print("ok")

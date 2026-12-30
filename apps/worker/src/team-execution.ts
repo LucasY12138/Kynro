@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,6 +34,9 @@ export type TeamEventEmitter = (
 export class TeamExecution {
   private readonly active = new Set<AgentAdapter>();
   private readonly abort = new AbortController();
+  /** Cancels the user-visible operations in progress; replaced after every cancel. */
+  private operations = new AbortController();
+  private readonly scope = new AsyncLocalStorage<AbortSignal>();
 
   constructor(
     private readonly sessionId: string,
@@ -50,7 +54,19 @@ export class TeamExecution {
     this.store.upsertTeamMember(this.sessionId, { ...member, status });
   }
 
+  /** Runs a command so that a later `cancelActive` ends it, including steps it has not reached yet. */
+  async cancellable<T>(operation: () => Promise<T>): Promise<T> {
+    return this.scope.run(this.operations.signal, operation);
+  }
+
+  async cancelActive(): Promise<void> {
+    this.operations.abort();
+    this.operations = new AbortController();
+    await Promise.allSettled([...this.active].map((adapter) => adapter.close()));
+  }
+
   private snapshot() {
+    if (this.scope.getStore()?.aborted) throw new Error("Cancelled");
     if (this.abort.signal.aborted) throw new Error("Team stopped");
     const snap = this.store.getSessionSnapshot(this.sessionId);
     if (!snap || snap.status !== "active") throw new Error("Session is not active");
@@ -136,7 +152,7 @@ export class TeamExecution {
     try {
       adapter = this.registry.createInstance(provider, cwd);
       this.active.add(adapter);
-      const probe = await adapter.probe();
+      const probe = await adapter.probe({ model: member.model });
       const check = policy.checkMasterSwitchEligibility({
         provider,
         capabilities: probe.capabilities,
@@ -223,7 +239,7 @@ export class TeamExecution {
           ...(meta?.taskId ? { taskId: meta.taskId } : {}),
           ...(meta?.detail ? { detail: meta.detail } : {}),
           durationMs: Date.now() - startTime,
-          error: (error as Error).message,
+          error: this.scope.getStore()?.aborted ? "Cancelled" : (error as Error).message,
         },
         { persist: true },
       );
@@ -463,7 +479,7 @@ export class TeamExecution {
             encoding: "utf8",
             env: { PATH: process.env.PATH },
             timeout: 60000,
-            signal: this.abort.signal,
+            signal: AbortSignal.any([this.abort.signal, ...(this.scope.getStore() ? [this.scope.getStore()!] : [])]),
           },
           (error, stdout, stderr) => {
             const output = redactText(stdout + stderr + (error?.message ?? ""));

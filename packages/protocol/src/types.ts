@@ -69,6 +69,14 @@ export interface ProviderCapabilities {
   notes: string[];
 }
 
+export interface UsageWindow {
+  kind: "five_hour" | "weekly";
+  /** Model group sharing this limit, for providers with several (e.g. "Gemini Models"). */
+  group?: string;
+  remainingPercent: number;
+  resetsAt: string | null;
+}
+
 export interface UsageReading {
   provider: ProviderId;
   source: "provider_api" | "provider_cli" | "estimated" | "unknown";
@@ -77,6 +85,10 @@ export interface UsageReading {
   usedPercent: number | null;
   summary: string;
   overageRisk: "none_known" | "possible" | "unknown";
+  /** Rolling limits reported by the provider. Live only; not stored in SQLite. */
+  windows?: UsageWindow[];
+  /** The `UsageWindow.group` used by the current model, when known. */
+  activeGroup?: string;
 }
 
 export interface TeamMember {

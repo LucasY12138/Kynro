@@ -239,3 +239,57 @@ test("read-only observe client receives live agent events while mutating RPCs st
   assert.ok(observedEvents.some((e) => e.type === "agent.started" && e.payload.instanceId === "codex#1"));
   assert.ok(observedEvents.some((e) => e.type === "agent.completed" && e.payload.instanceId === "codex#1"));
 });
+
+test("turn.cancel stops Master turns and team work, and the session stays usable", { timeout: 20_000 }, async (t) => {
+  const dir = tempDir(t);
+  const registry = new AdapterRegistry();
+  let started: () => void = () => {};
+  registry.register(
+    new FakeAdapter({
+      provider: "codex",
+      version: "0.180.0",
+      onTurn: async (input, { signal }) => {
+        if (!input.prompt.includes("wait")) return { status: "completed", responseText: "ok" };
+        started();
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { status: "cancelled", responseText: "" };
+      },
+    }),
+  );
+  const worker = new SessionWorker({
+    dbPath: join(dir, "kynro.db"), socketPath: join(dir, "run", "s.sock"), projectRoot: dir, registry,
+  });
+  await worker.start();
+  t.after(() => worker.stop());
+  const client = new WorkerClient({ socketPath: worker.socketPath, token: worker.token });
+  t.after(() => client.close());
+  await client.call("attach");
+
+  const running = () => new Promise<void>((resolve) => (started = resolve));
+  let ready = running();
+  const turn = client.call<{ status: string }>("turn.submit", { prompt: "wait here" }, 0);
+  await ready;
+  await client.call("turn.cancel");
+  assert.equal((await turn).status, "cancelled");
+  assert.equal((await client.call<{ status: string }>("turn.submit", { prompt: "next" })).status, "completed");
+
+  await client.call("team.dev", { specs: [{ provider: "codex", role: "lead", priority: 1 }] });
+  ready = running();
+  const events: SessionEvent[] = [];
+  client.onEvent((e) => events.push(e));
+  const plan = client.call("plan.create", { goal: "wait for it" }, 0);
+  const rejected = assert.rejects(plan, /Cancelled|Incomplete/);
+  await ready;
+  await client.call("turn.cancel");
+  await rejected;
+  assert.equal(events.find((e) => e.type === "agent.failed")?.payload.error, "Cancelled");
+
+  // The next team operation is not affected by the earlier cancel.
+  const reply = await client.call<{ replies: Array<{ body: string }> }>("message.send", { to: "codex#1", body: "hello" });
+  assert.equal(reply.replies[0]?.body, "ok");
+
+  // Reattaching returns the conversation so far.
+  await client.call("detach");
+  const again = await client.call<{ turns: Array<{ promptSummary: string }> }>("attach");
+  assert.deepEqual(again.turns.map((x) => x.promptSummary), ["wait here", "next"]);
+});

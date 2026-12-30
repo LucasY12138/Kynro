@@ -137,23 +137,35 @@ export class SessionCore {
   }
 
   async doctor(): Promise<ProbeResult[]> {
-    const results = await this.registry.probeAll();
-    for (const probe of results) {
-      this.store.recordUsage(this.sessionId, probe.usage);
-    }
-    return results;
+    const probes = await Promise.all(
+      this.registry.listProviders().map(async (provider) => {
+        const probe = await this.registry.get(provider)!.probe();
+        // Report each provider as soon as it answers; one slow CLI must not hold back the rest.
+        this.emitLiveEvent("usage.updated", "core", { reading: probe.usage, connected: probe.available });
+        return probe;
+      }),
+    );
+    for (const probe of probes) this.store.recordUsage(this.sessionId, probe.usage);
+    return probes;
   }
 
-  async readUsage(): Promise<UsageReading[]> {
-    const readings: UsageReading[] = [];
-    for (const provider of this.registry.listProviders()) {
-      const adapter = this.registry.get(provider);
-      if (!adapter) continue;
-      const reading = await adapter.readUsage();
-      this.store.recordUsage(this.sessionId, reading);
-      readings.push(reading);
+  /**
+   * Reads quotas without a full probe. `background` refreshes are only pushed to clients,
+   * so periodic polling does not grow the event log.
+   */
+  async readUsage(opts: { providers?: ProviderId[]; background?: boolean } = {}): Promise<UsageReading[]> {
+    const providers = this.registry.listProviders().filter((p) => opts.providers?.includes(p) ?? true);
+    const readings = await Promise.all(
+      providers.map(async (provider) => {
+        const reading = await this.registry.get(provider)!.readUsage();
+        this.emitLiveEvent("usage.updated", "core", { reading });
+        return reading;
+      }),
+    );
+    if (!opts.background) {
+      for (const reading of readings) this.store.recordUsage(this.sessionId, reading);
+      this.emitEvent("usage.updated", "core", { count: readings.length });
     }
-    this.emitEvent("usage.updated", "core", { count: readings.length });
     return readings;
   }
 
@@ -314,7 +326,7 @@ export class SessionCore {
       return { ok: false, snapshot: snap, reason };
     }
 
-    const probe = await adapter.probe();
+    const probe = await adapter.probe({ model: params.model ?? null });
     const policy = this.buildPolicy(snap);
     const check = policy.checkMasterSwitchEligibility({
       provider: params.provider,
@@ -385,6 +397,21 @@ export class SessionCore {
    * Rejects stale-epoch commands; mediates every tool call through PolicyEngine + execution ledger.
    */
   async runTurn(prompt: string, expectedEpoch?: number): Promise<TurnSummary> {
+    // Registered before preflight so that a cancel is honored while the provider is still starting.
+    const abort = new AbortController();
+    this.activeAbort = abort;
+    try {
+      return await this.executeTurn(prompt, expectedEpoch, abort);
+    } finally {
+      if (this.activeAbort === abort) this.activeAbort = null;
+    }
+  }
+
+  private async executeTurn(
+    prompt: string,
+    expectedEpoch: number | undefined,
+    abort: AbortController,
+  ): Promise<TurnSummary> {
     const startTime = Date.now();
     const snap = this.getSnapshot();
     if (!snap.masterProvider) {
@@ -406,7 +433,8 @@ export class SessionCore {
       dataTag: "workspace", masterEpoch: snap.masterEpoch,
     });
     if (sharing.decision !== "allow") throw new Error(sharing.reason);
-    const probe = await adapter.probe();
+    const probe = await adapter.probe(snap.masterModel ? { model: snap.masterModel } : {});
+    if (abort.signal.aborted) throw new Error("Turn cancelled");
     if (!probe.available) throw new MasterUnavailable("disconnect", "Master unavailable");
     if (probe.usage.remainingPercent === 0) throw new MasterUnavailable("quota_exhausted", "Master quota exhausted");
     const check = policy.checkMasterSwitchEligibility({
@@ -420,6 +448,7 @@ export class SessionCore {
     }
 
     await this.ensureAdapterStarted(adapter, snap, probe);
+    if (abort.signal.aborted) throw new Error("Turn cancelled");
 
     const turnEpoch = snap.masterEpoch;
     const provider = snap.masterProvider;
@@ -442,9 +471,6 @@ export class SessionCore {
     const failedActions: string[] = [];
     const pendingApprovals: string[] = [];
     const testsRun: Array<{ command: string; passed: boolean; exitCode: number }> = [];
-
-    const abort = new AbortController();
-    this.activeAbort = abort;
 
     const executeTool = async (proposal: ToolActionProposal): Promise<ToolActionResult> => {
       const toolDetail =

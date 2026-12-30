@@ -11,6 +11,7 @@ import type {
   AgentAdapter,
   ProbeResult,
 } from "./types.js";
+import { parseClaudeRateLimit, unknownUsage, withoutExpiredWindows } from "./usage.js";
 
 const CLAUDE_ARGS = [
   "-p",
@@ -27,11 +28,15 @@ const CLAUDE_ARGS = [
   "--no-session-persistence",
 ];
 
+// Limits belong to the signed-in account, so every instance in this process shares the last figures.
+let lastAccountUsage: UsageReading | null = null;
+
 export class ClaudeAdapter implements AgentAdapter {
   readonly provider = "claude" as const;
   private readonly binary: string;
   private readonly defaultCwd: string;
   private channel: JsonRpcChannel | null = null;
+  private lastStart: AdapterStartOptions | null = null;
   private cachedVersion: string | null = null;
   private cachedCaps: ProviderCapabilities;
 
@@ -47,8 +52,10 @@ export class ClaudeAdapter implements AgentAdapter {
     });
   }
 
-  private detectVersion(cwd: string): { found: boolean; version: string | null; error?: string } {
-    const res = runSafeCli(this.binary, ["--version"], cwd);
+  private async detectVersion(
+    cwd: string,
+  ): Promise<{ found: boolean; version: string | null; error?: string }> {
+    const res = await runSafeCli(this.binary, ["--version"], cwd);
     if (!res.ok) {
       return { found: res.code !== "ENOENT", version: null, error: res.message };
     }
@@ -59,7 +66,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
   async probe(): Promise<ProbeResult> {
     const issues: string[] = [];
-    const verInfo = this.detectVersion(this.defaultCwd);
+    const verInfo = await this.detectVersion(this.defaultCwd);
     const usage = await this.readUsage();
     if (!verInfo.found || !verInfo.version) {
       issues.push(verInfo.error ?? "claude CLI not found on PATH.");
@@ -87,7 +94,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     let loginVerified = false;
     let loginDetails = "Not authenticated";
-    const authRes = runSafeCli(this.binary, ["auth", "status"], this.defaultCwd);
+    const authRes = await runSafeCli(this.binary, ["auth", "status"], this.defaultCwd);
     if (authRes.ok) {
       try {
         const parsed = JSON.parse(authRes.stdout) as { loggedIn?: boolean; authMethod?: string };
@@ -145,7 +152,7 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   async start(opts: AdapterStartOptions): Promise<AdapterSessionHandle> {
-    if (!this.cachedVersion) this.detectVersion(opts.cwd);
+    if (!this.cachedVersion) await this.detectVersion(opts.cwd);
     const args = opts.model ? [...CLAUDE_ARGS, "--model", opts.model] : CLAUDE_ARGS;
     const ch = spawnJsonRpcChannel(this.binary, args, {
       cwd: opts.cwd,
@@ -153,6 +160,7 @@ export class ClaudeAdapter implements AgentAdapter {
     });
     await ch.request("initialize", {}, 20000);
     this.channel = ch;
+    this.lastStart = opts;
     return {
       provider: "claude",
       nativeSessionRef: `claude_${randomUUID().slice(0, 8)}`,
@@ -170,6 +178,8 @@ export class ClaudeAdapter implements AgentAdapter {
     input: AdapterSendInput,
     onEvent?: (event: AdapterEvent) => void,
   ): Promise<AdapterTurnResult> {
+    // Cancelling a turn ends the Claude process; start a new one for the next turn.
+    if ((!this.channel || this.channel.isClosed) && this.lastStart) await this.start(this.lastStart);
     if (!this.channel) throw new Error("Claude session not started");
     const text = input.handoffContext
       ? `${input.handoffContext}\n\nUser request:\n${input.prompt}`
@@ -190,6 +200,9 @@ export class ClaudeAdapter implements AgentAdapter {
         resolve(res);
       };
       const unsub = this.channel!.onEvent((msg) => {
+        if (msg.type === "rate_limit_event") {
+          lastAccountUsage = parseClaudeRateLimit(msg) ?? lastAccountUsage;
+        }
         if (msg.type === "stream_event") {
           const event = msg.event as
             | { type?: string; delta?: { type?: string; thinking?: string; text?: string } }
@@ -263,15 +276,10 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   async readUsage(): Promise<UsageReading> {
-    return {
-      provider: "claude",
-      source: "unknown",
-      reportedAt: new Date().toISOString(),
-      remainingPercent: null,
-      usedPercent: null,
-      summary: "Unknown (Claude CLI does not expose remaining subscription quota)",
-      overageRisk: "unknown",
-    };
+    return (
+      (lastAccountUsage && withoutExpiredWindows(lastAccountUsage)) ??
+      unknownUsage("claude", "Unknown until the first Claude turn in this session")
+    );
   }
 
   async close(): Promise<void> {

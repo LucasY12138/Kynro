@@ -13,6 +13,11 @@ export interface ProbeResult {
   connectHint: string;
 }
 
+export interface ProbeOptions {
+  /** Model about to be used. `null` means the provider default; omitted means the current session's. */
+  model?: string | null;
+}
+
 export interface AdapterStartOptions {
   cwd: string;
   model?: string | null;
@@ -73,7 +78,7 @@ export interface AdapterTurnResult {
 export interface AgentAdapter {
   readonly provider: ProviderId;
   createInstance?(): AgentAdapter;
-  probe(): Promise<ProbeResult>;
+  probe(opts?: ProbeOptions): Promise<ProbeResult>;
   capabilities(): ProviderCapabilities;
   start(opts: AdapterStartOptions): Promise<AdapterSessionHandle>;
   resume(nativeSessionRef: string, opts: AdapterStartOptions): Promise<AdapterSessionHandle>;

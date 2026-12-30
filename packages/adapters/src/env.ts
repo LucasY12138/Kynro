@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcessByStdio } from "node:child_process";
+import { execFile, spawn, type ChildProcessByStdio } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
@@ -29,29 +29,33 @@ export function buildSanitizedEnv(source: NodeJS.ProcessEnv = process.env): Reco
   return out;
 }
 
+/** Runs a provider CLI without blocking the worker, which may be streaming another turn. */
 export function runSafeCli(
   bin: string,
   args: string[],
   cwd: string,
   timeoutMs = 15000,
-): { ok: true; stdout: string } | { ok: false; code: string; message: string } {
-  try {
-    const stdout = execFileSync(bin, args, {
-      cwd,
-      env: buildSanitizedEnv(),
-      encoding: "utf8",
-      timeout: timeoutMs,
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    return { ok: true, stdout };
-  } catch (err) {
-    const e = err as NodeJS.ErrnoException & { stderr?: string };
-    return {
-      ok: false,
-      code: e.code ?? "EXEC_FAILED",
-      message: (e.stderr?.toString().trim() || e.message || "command failed").slice(0, 240),
-    };
-  }
+): Promise<{ ok: true; stdout: string } | { ok: false; code: string; message: string }> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      bin,
+      args,
+      { cwd, env: buildSanitizedEnv(), encoding: "utf8", timeout: timeoutMs },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ ok: true, stdout: stdout.trim() });
+          return;
+        }
+        resolve({
+          ok: false,
+          code: String(err.code ?? "EXEC_FAILED"),
+          message: (stderr.trim() || err.message || "command failed").slice(0, 240),
+        });
+      },
+    );
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+  });
 }
 
 export interface JsonRpcChannel {

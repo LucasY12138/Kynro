@@ -5,11 +5,16 @@ import {
   divider,
   drawBox,
   formatDuration,
+  oneLine,
   providerColor,
+  sanitizeDeep,
+  sanitizeTerminalText,
   SPINNER_FRAMES,
   style,
   truncateVisible,
 } from "./theme.js";
+import { canUseAltScreen, Screen, type Frame } from "./screen.js";
+import { Transcript } from "./transcript.js";
 
 export interface AgentWatchOptions {
   socketPath: string;
@@ -39,6 +44,153 @@ export async function runAgentWatch(opts: AgentWatchOptions): Promise<void> {
     controllerId: `watch_${opts.instanceId}_${process.pid}`,
   });
 
+  try {
+    if (canUseAltScreen()) await watchFullscreen(client, opts);
+    else await watchInline(client, opts);
+  } catch (err) {
+    process.stderr.write(`${style.error("[ERR]")} Monitor failed: ${sanitizeTerminalText((err as Error).message)}\n`);
+    process.exitCode = 1;
+  } finally {
+    client.close();
+  }
+}
+
+interface Observed {
+  snapshot: SessionSnapshot;
+  tasks: TaskNode[];
+  events: SessionEvent[];
+}
+
+/** Resolves on Ctrl+C / SIGTERM, or when the worker goes away. */
+function untilSessionEnds(client: WorkerClient, onStop?: (stop: () => void) => void): Promise<void> {
+  return new Promise((resolve) => {
+    const keepAlive = setInterval(() => {
+      void client.call("ping", undefined, 3000).catch(done);
+    }, 2000);
+    function done(): void {
+      clearInterval(keepAlive);
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.off(signal, done);
+      resolve();
+    }
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, done);
+    onStop?.(done);
+  });
+}
+
+async function watchFullscreen(client: WorkerClient, opts: AgentWatchOptions): Promise<void> {
+  const transcript = new Transcript();
+  const color = providerColor(opts.provider);
+  let status: "ready" | "working" | "done" | "failed" = "ready";
+  let phase = "Waiting for assignment…";
+  let startedAt = 0;
+  let frame = 0;
+  let sessionId = "";
+  let stop: () => void = () => {};
+
+  const apply = (event: SessionEvent) => {
+    const p = event.payload;
+    if (String(p.instanceId ?? p.ownerInstanceId ?? event.actor ?? "") !== opts.instanceId) return;
+    const text = String(p.text ?? "");
+    switch (event.type) {
+      case "task.assigned":
+        transcript.add("notice", `Task assigned: ${String(p.taskId ?? "")}`);
+        break;
+      case "agent.started":
+        status = "working";
+        startedAt = Date.parse(event.timestamp) || Date.now();
+        phase = oneLine([p.phase ?? "working", p.taskId, p.detail].filter(Boolean).join(" · "));
+        transcript.add("user", phase);
+        break;
+      case "agent.thinking":
+        if (text) transcript.append("thinking", text);
+        break;
+      case "agent.delta":
+        if (text) transcript.append("assistant", text, opts.provider);
+        break;
+      case "agent.tool":
+        transcript.add("tool", `▸ ${String(p.tool ?? "tool")} ${String(p.detail ?? p.status ?? "")}`);
+        break;
+      case "agent.completed":
+        status = "done";
+        transcript.add(
+          "notice",
+          `✓ Completed ${String(p.phase ?? "")}${typeof p.durationMs === "number" ? ` in ${formatDuration(p.durationMs)}` : ""}`,
+        );
+        break;
+      case "agent.failed":
+        status = "failed";
+        transcript.add("error", String(p.error ?? "unknown error"));
+        break;
+    }
+  };
+
+  const draw = (columns: number, height: number): Frame => {
+    const width = Math.max(10, columns - 2);
+    const tone = { ready: "accent", working: "warn", done: "success", failed: "error" } as const;
+    const elapsed = status === "working" ? style.muted(` (${formatDuration(Date.now() - startedAt)})`) : "";
+    const spinner = status === "working" ? `${style.accent(SPINNER_FRAMES[frame % SPINNER_FRAMES.length]!)} ` : "";
+    const header = [
+      `${color(style.bold(opts.instanceId))}  ${style.muted(opts.role)}  ${style.pill(status.toUpperCase(), tone[status])}  ${style.muted(sessionId)}`,
+      style.muted(oneLine(opts.worktreePath ?? "")),
+    ];
+    const footer = [`${spinner}${phase}${elapsed}`, style.muted("pgup/pgdn scroll · q close")];
+    const room = Math.max(1, height - header.length - footer.length - 1);
+    const view = transcript.viewport(width, room);
+    const blank = Array.from({ length: room - view.length }, () => "");
+    const rows = [...header, "", ...view, ...blank, ...footer];
+    return { rows: rows.map((l) => ` ${truncateVisible(l, width)}`), cursor: null };
+  };
+
+  const screen = new Screen({
+    draw,
+    onInput: (event) => {
+      if (event.type === "wheel") transcript.scroll(event.direction === "up" ? 3 : -3);
+      else if (event.type === "text" && event.text === "q") stop();
+      else if (event.type === "key") {
+        if (event.ctrl && (event.name === "c" || event.name === "d")) stop();
+        else if (event.name === "pageup") transcript.page(1);
+        else if (event.name === "pagedown") transcript.page(-1);
+        else if (event.name === "up") transcript.scroll(1);
+        else if (event.name === "down") transcript.scroll(-1);
+      }
+    },
+  });
+
+  // Live events can arrive before the backlog does; apply them after it.
+  let queued: SessionEvent[] | null = [];
+  client.onEvent((event) => {
+    if (queued) queued.push(event);
+    else apply(event);
+    screen.update();
+  });
+  const observed = await client.call<Observed>("observe", { fromSeq: 0 });
+  sessionId = observed.snapshot.sessionId;
+  for (const t of observed.tasks.filter((t) => t.ownerInstanceId === opts.instanceId)) {
+    transcript.add("notice", `Task ${t.id}: ${t.title} [${t.status}]`);
+  }
+  for (const event of observed.events) apply(event);
+  const seen = new Set(observed.events.map((e) => e.eventId));
+  for (const event of queued) if (!seen.has(event.eventId)) apply(event);
+  queued = null;
+
+  const ticker = setInterval(() => {
+    frame++;
+    if (status === "working") screen.update();
+  }, 100);
+  screen.enter();
+  try {
+    await untilSessionEnds(client, (fn) => (stop = fn));
+  } finally {
+    clearInterval(ticker);
+    screen.leave();
+  }
+  // The alternate screen is gone now; leave the agent's output in the normal scrollback.
+  const lines = transcript.lines(Math.max(10, (process.stdout.columns || 80) - 1));
+  process.stdout.write(`${lines.join("\n")}\n\n${style.subtle("Monitor disconnected.")}\n`);
+}
+
+/** Line-by-line monitor for terminals without an alternate screen. */
+async function watchInline(client: WorkerClient, opts: AgentWatchOptions): Promise<void> {
   const pColor = providerColor(opts.provider);
   const cols = () => process.stdout.columns || 88;
   let status: "ready" | "working" | "done" | "failed" = "ready";
@@ -94,7 +246,6 @@ export async function runAgentWatch(opts: AgentWatchOptions): Promise<void> {
   };
 
   const renderHeader = (snap: SessionSnapshot) => {
-    process.stdout.write("\x1b[2J\x1b[H");
     const statusPill =
       status === "working"
         ? style.pill("WORKING", "warn")
@@ -115,7 +266,7 @@ export async function runAgentWatch(opts: AgentWatchOptions): Promise<void> {
   };
 
   const handleEvent = (event: SessionEvent) => {
-    const p = event.payload;
+    const p = sanitizeDeep(event.payload);
     const targetId = String(p.instanceId ?? p.ownerInstanceId ?? event.actor ?? "");
 
     if (event.type === "task.assigned" && targetId === opts.instanceId) {
@@ -219,11 +370,7 @@ export async function runAgentWatch(opts: AgentWatchOptions): Promise<void> {
 
   try {
     client.onEvent(handleEvent);
-    const observed = await client.call<{
-      snapshot: SessionSnapshot;
-      tasks: TaskNode[];
-      events: SessionEvent[];
-    }>("observe", { fromSeq: 0 });
+    const observed = sanitizeDeep(await client.call<Observed>("observe", { fromSeq: 0 }));
 
     renderHeader(observed.snapshot);
 
@@ -240,31 +387,11 @@ export async function runAgentWatch(opts: AgentWatchOptions): Promise<void> {
       );
     }
 
-    // Keep process alive until SIGINT/SIGTERM or worker socket closes
-    await new Promise<void>((resolve) => {
-      const done = () => {
-        stopSpinner();
-        closeOpenSections();
-        resolve();
-      };
-      process.once("SIGINT", done);
-      process.once("SIGTERM", done);
-      // Poll lightweight ping every 5s to detect socket close cleanly
-      const keepAlive = setInterval(() => {
-        void client.call("ping", undefined, 3000).catch(() => {
-          clearInterval(keepAlive);
-          done();
-        });
-      }, 5000);
-      keepAlive.unref();
-    });
-
+    await untilSessionEnds(client);
+    stopSpinner();
+    closeOpenSections();
     process.stdout.write(`\n${style.subtle("Session ended. Monitor disconnected.")}\n`);
-  } catch (err) {
-    process.stderr.write(`${style.error("[ERR]")} Monitor failed: ${(err as Error).message}\n`);
-    process.exitCode = 1;
   } finally {
     stopSpinner();
-    client.close();
   }
 }
